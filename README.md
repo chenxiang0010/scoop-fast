@@ -34,16 +34,14 @@ scoop-fast 要支持完整正则（`New-Object Regex` 的语义），代价就�
 
 ## 安装
 
-需要 Zig 0.17.1 及以上。
+### 用 scoop 安装（推荐）
 
 ```powershell
-git clone https://github.com/<you>/scoop-fast
-cd scoop-fast
-zig build -Doptimize=ReleaseFast
-# 产物在 zig-out/bin/scoop-fast.exe，放进 PATH 任意位置
+scoop bucket add custom https://github.com/chenxiang0010/scoop-bucket
+scoop install scoop-fast
 ```
 
-把产物放到 PATH 里任意位置（推荐 `~/.local/bin`），再把钩子写进 `$PROFILE`：
+然后把钩子写进 `$PROFILE`：
 
 ```powershell
 if (Get-Command scoop-fast -CommandType Application -ErrorAction SilentlyContinue) {
@@ -51,11 +49,27 @@ if (Get-Command scoop-fast -CommandType Application -ErrorAction SilentlyContinu
 }
 ```
 
+### 从源码构建
+
+需要 Zig 0.17.1 及以上。
+
+```powershell
+git clone https://github.com/chenxiang0010/scoop-fast
+cd scoop-fast
+zig build -Doptimize=ReleaseFast
+# 产物在 zig-out/bin/scoop-fast.exe
+```
+
+构建出的 exe 放进 PATH 任意位置即可（用 scoop 装的话 shim 已经在 PATH 里），
+钩子照样加进 `$PROFILE`。
+
+### 钩子做了什么
+
 钩子会定义同名 `scoop` 函数，拦截上表中的子命令，其余命令原样转给原生 scoop。
 任何一步出错都静默回退到原生实现，不会破坏现有环境。
 
-钩子也会接管 `scoop search`（直接调 `scoop-search.exe --json`），
-所以装了 scoop-search 也不会和它抢 `scoop` 函数，两者加载顺序随意。
+它抓回退目标时只认 `Application` / `ExternalScript`，不认 `Function` ——
+这样和 scoop-search 的钩子共存也不会互相递归，两者加载顺序随意。
 
 ## 原理
 
