@@ -99,6 +99,7 @@ fn printUsage(out: *std.Io.Writer) !void {
         \\  info <app>          Show app information
         \\  export [-c]         Export installed apps as JSON
         \\  depends <app>       List dependencies in install order
+        \\  search <query>      Search local buckets (regex, matches names and bins)
         \\
         \\Options:
         \\  --json              Always print JSON envelope
