@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [main, master]
 
+# 打 tag 时要创建 GitHub Release，默认的只读 token 会 403
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -38,3 +42,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: zig-out/bin/scoop-fast.exe
+          generate_release_notes: true
