@@ -166,8 +166,8 @@ src/
   parallel.zig     并行 forEach
   ts.zig           ISO 时间格式化
   size.zig         文件大小格式化
-  hook.zig         PowerShell 钩子（@embedFile）
-  hook/scoop.ps1   钩子源码
+  hook.zig         PowerShell 钩子加载器（@embedFile）
+  hook.ps1         钩子脚本源码
   regex.zig        极简正则引擎（Thompson NFA，支持 . * + ? | () [] ^ $ \\）
   out/json.zig     JSON 信封
   out/pretty_json.zig  4 空格缩进的 JSON 美化
