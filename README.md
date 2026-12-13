@@ -120,8 +120,11 @@ function scoop-export { & scoop-fast export @args }
 3. **`which` 对 PowerShell 别名的处理更准确。**
    原生把 `ls` 当成内置别名而查不到，scoop-fast 会返回 shim 的真实目标。
 4. **`search` 不复刻 `search_remotes`。**
-   原生在本地 0 结果时会去 GitHub API 搜远程 bucket，scoop-fast 只搜本地，
-   直接报 `no matches found`。远程搜索要 API token，且结果不稳定，收益太低。
+   原生在本地 0 结果时会去 GitHub API 搜**未安装**的 known bucket
+   （`buckets.json` 里 nirsoft / php / nonportable / games 之类），
+   逐个拉 `git/trees/HEAD?recursive=1` 做文件名匹配。scoop-fast 只搜本地，
+   直接报 `no matches found`。实测这一步能把一次空结果查询拖到 21 s，
+   而结果只有名字没有版本和 bin，收益太低。
 5. **`search` 比 `scoop-search` 慢一点。**
    `scoop-search` 只做大小写不敏感的子串匹配，scoop-fast 支持完整正则，
    走 Thompson NFA，每个 manifest 都要真跑一遍状态机。
