@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (opt.version) {
-        try out.writeAll("scoop-fast 0.1.0\n");
+        try out.writeAll("scoop-fast 0.1.1\n");
         return;
     }
     if (opt.help or opt.command == null) {

@@ -75,7 +75,18 @@ pub fn run(
     else
         null;
 
+    // 已安装或显式指定 bucket 时直接定位；否则在全 bucket 里搜（对齐 Find-AppBucket）
+    var found_bucket: ?[]const u8 = lookup_bucket;
     var manifest = try buckets.loadManifest(allocator, io, p, app, lookup_bucket, lookup_url);
+    var found_bucket_owned: ?[]u8 = null;
+    defer if (found_bucket_owned) |b| allocator.free(b);
+    if (manifest == null and lookup_bucket == null and lookup_url == null) {
+        if (try buckets.findAppBucket(allocator, io, p, app)) |hit| {
+            found_bucket_owned = hit.bucket;
+            found_bucket = hit.bucket;
+            manifest = hit.manifest;
+        }
+    }
     defer if (manifest) |*m| m.deinit();
     const m = &(manifest orelse {
         try json.writeFailure(out, "manifest not found");
@@ -99,7 +110,7 @@ pub fn run(
         .p = p,
         .debug = debug,
         .app = app,
-        .parsed_bucket = parsed.bucket,
+        .parsed_bucket = found_bucket,
         .m = m,
         .installed = installed_app,
         .manifest_version = manifest_version,
