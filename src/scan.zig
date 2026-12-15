@@ -9,6 +9,7 @@ const paths_mod = @import("paths.zig");
 const install_info = @import("install_info.zig");
 const buckets = @import("buckets.zig");
 const version = @import("version.zig");
+const parallel = @import("parallel.zig");
 const Manifest = @import("manifest.zig").Manifest;
 
 /// 一个已安装应用的快照。
@@ -78,6 +79,116 @@ pub fn build(
     return buildInternal(allocator, io, p, root, debug, true);
 }
 
+/// 一个待扫描的 app 目录（只 readdir 得到的名字）。
+const Seed = struct {
+    name: []u8,
+    global: bool,
+};
+
+/// 并行扫描每个 app 的上下文。
+const BuildCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    p: paths_mod.Paths,
+    no_junction: bool,
+    force_update: bool,
+    update_nightly: bool,
+    check_manifest: bool,
+    seeds: []const Seed,
+    out: []InstalledApp,
+    errs: []?anyerror,
+};
+
+/// 释放一个 InstalledApp 持有的全部内存。
+fn freeApp(allocator: std.mem.Allocator, a: *InstalledApp) void {
+    allocator.free(a.name);
+    if (a.version) |v| allocator.free(v);
+    if (a.latest_version) |v| allocator.free(v);
+    for (a.missing_deps) |d| allocator.free(d);
+    allocator.free(a.missing_deps);
+    a.info.deinit(allocator);
+}
+
+/// 并行入口：把第 i 个 seed 的结果写进 out[i]。
+fn buildApp(ctx: *BuildCtx, i: usize) void {
+    if (buildOne(ctx, ctx.seeds[i])) |app| {
+        ctx.out[i] = app;
+    } else |e| {
+        ctx.errs[i] = e;
+    }
+}
+
+/// 扫描单个 app 目录，构建 InstalledApp。
+fn buildOne(ctx: *BuildCtx, seed: Seed) !InstalledApp {
+    const allocator = ctx.allocator;
+    const io = ctx.io;
+
+    var app = InstalledApp{
+        .name = try allocator.dupe(u8, seed.name),
+        .global = seed.global,
+        .version = null,
+        .info = .{},
+        .updated = null,
+        .failed = false,
+        .deprecated = false,
+        .bucket = null,
+        .latest_version = null,
+        .removed = false,
+        .outdated = false,
+        .missing_deps = try allocator.alloc([]const u8, 0),
+    };
+    errdefer freeApp(allocator, &app);
+
+    const app_dir = try ctx.p.appDir(allocator, app.name, seed.global);
+    defer allocator.free(app_dir);
+
+    app.version = try install_info.selectCurrentVersion(allocator, io, app_dir, ctx.no_junction);
+
+    // failed：有 app 目录但没有可用 current
+    const has_current_path = blk: {
+        const cp = try std.fs.path.join(allocator, &[_][]const u8{ app_dir, "current" });
+        defer allocator.free(cp);
+        break :blk utils.pathExists(io, cp);
+    };
+    app.failed = if (ctx.no_junction) false else (!has_current_path and app.version == null);
+
+    // install info 与 Updated 都来自版本目录
+    if (app.version) |v| {
+        const vdir = try ctx.p.versionDir(allocator, app.name, v, seed.global);
+        defer allocator.free(vdir);
+        app.info = try install_info.load(allocator, io, vdir);
+        app.bucket = app.info.bucket;
+        if (try install_info.infoFilePath(allocator, io, vdir)) |info_path| {
+            defer allocator.free(info_path);
+            if (utils.statPath(io, info_path)) |s| app.updated = s.mtime.nanoseconds;
+        }
+    }
+
+    // deprecated：buckets/<bucket>/deprecated/<app>.json 存在
+    if (app.bucket) |b| {
+        const dep_dir = try std.fs.path.join(allocator, &[_][]const u8{ ctx.p.buckets, b, "deprecated" });
+        defer allocator.free(dep_dir);
+        if (utils.pathExists(io, dep_dir)) {
+            const sanitized = try buckets.sanitizePath(allocator, app.name);
+            defer allocator.free(sanitized);
+            const target = try std.fmt.allocPrint(allocator, "{s}.json", .{sanitized});
+            defer allocator.free(target);
+            const full = try std.fs.path.join(allocator, &[_][]const u8{ dep_dir, target });
+            defer allocator.free(full);
+            if (utils.pathExists(io, full)) app.deprecated = true;
+        }
+    }
+
+    // manifest 检查：latest_version / removed / outdated / missing_deps
+    if (ctx.check_manifest) {
+        try fillManifestStatus(allocator, io, ctx.p, &app, ctx.force_update, ctx.update_nightly);
+    } else if (app.version) |v| {
+        app.latest_version = try allocator.dupe(u8, v);
+    }
+
+    return app;
+}
+
 /// 建立索引，可控制是否检查远程 manifest。
 pub fn buildInternal(
     allocator: std.mem.Allocator,
@@ -87,21 +198,17 @@ pub fn buildInternal(
     debug: utils.DebugLogger,
     check_manifest: bool,
 ) !Index {
+    _ = debug;
     const no_junction = env.configGetBool(allocator, root, "no_junction");
     const force_update = env.configGetBool(allocator, root, "force_update");
     const update_nightly = env.configGetBool(allocator, root, "update_nightly");
 
-    var apps = std.array_list.Managed(InstalledApp).init(allocator);
-    errdefer {
-        for (apps.items) |*a| {
-            allocator.free(a.name);
-            if (a.version) |v| allocator.free(v);
-            a.info.deinit(allocator);
-        }
-        apps.deinit();
+    // 先只 readdir 收集 app 目录名（用户级在前，全局级在后）
+    var seeds = std.array_list.Managed(Seed).init(allocator);
+    defer {
+        for (seeds.items) |s| allocator.free(s.name);
+        seeds.deinit();
     }
-
-    // 先扫用户级，再扫全局级
     for ([_]bool{ false, true }) |global| {
         const apps_dir = p.appsDir(global);
         var dir = std.Io.Dir.openDirAbsolute(io, apps_dir, .{ .iterate = true }) catch continue;
@@ -111,77 +218,39 @@ pub fn buildInternal(
         while (try it.next(io)) |entry| {
             if (entry.kind != .directory) continue;
             if (std.mem.eql(u8, entry.name, "scoop")) continue;
-
             const name = try allocator.dupe(u8, entry.name);
             errdefer allocator.free(name);
+            try seeds.append(.{ .name = name, .global = global });
+        }
+    }
 
-            const app_dir = try p.appDir(allocator, name, global);
-            defer allocator.free(app_dir);
+    // 再按 app 并行读各自的 install.json / manifest（80 多个目录，串行 ~20ms）
+    const out = try allocator.alloc(InstalledApp, seeds.items.len);
+    const errs = try allocator.alloc(?anyerror, seeds.items.len);
+    for (errs) |*e| e.* = null;
+    defer allocator.free(errs);
 
-            const version_str = try install_info.selectCurrentVersion(allocator, io, app_dir, no_junction);
+    var ctx = BuildCtx{
+        .allocator = allocator,
+        .io = io,
+        .p = p,
+        .no_junction = no_junction,
+        .force_update = force_update,
+        .update_nightly = update_nightly,
+        .check_manifest = check_manifest,
+        .seeds = seeds.items,
+        .out = out,
+        .errs = errs,
+    };
+    try parallel.forEach(allocator, seeds.items.len, &ctx, buildApp);
 
-            // failed：有 app 目录但没有可用 current
-            const has_current_path = blk: {
-                const cp = try std.fs.path.join(allocator, &[_][]const u8{ app_dir, "current" });
-                defer allocator.free(cp);
-                break :blk utils.pathExists(io, cp);
-            };
-            const is_failed = if (no_junction) false else (!has_current_path and version_str == null);
-
-            // install info 与 Updated 都来自版本目录
-            var info = install_info.InstallInfo{};
-            var updated: ?i96 = null;
-            if (version_str) |v| {
-                const vdir = try p.versionDir(allocator, name, v, global);
-                defer allocator.free(vdir);
-                info = try install_info.load(allocator, io, vdir);
-                if (try install_info.infoFilePath(allocator, io, vdir)) |info_path| {
-                    defer allocator.free(info_path);
-                    if (utils.statPath(io, info_path)) |s| updated = s.mtime.nanoseconds;
-                }
+    for (errs) |e| {
+        if (e) |err| {
+            for (out, 0..) |*a, j| {
+                if (errs[j] == null) freeApp(allocator, a);
             }
-
-            var app = InstalledApp{
-                .name = name,
-                .global = global,
-                .version = version_str,
-                .info = info,
-                .updated = updated,
-                .failed = is_failed,
-                .deprecated = false,
-                .bucket = info.bucket,
-                .latest_version = null,
-                .removed = false,
-                .outdated = false,
-                .missing_deps = try allocator.alloc([]const u8, 0),
-            };
-
-            // deprecated：buckets/<bucket>/deprecated/<app>.json 存在
-            if (app.bucket) |b| {
-                const dep_dir = try std.fs.path.join(allocator, &[_][]const u8{ p.buckets, b, "deprecated" });
-                defer allocator.free(dep_dir);
-                if (utils.pathExists(io, dep_dir)) {
-                    const sanitized = try buckets.sanitizePath(allocator, name);
-                    defer allocator.free(sanitized);
-                    const target = try std.fmt.allocPrint(allocator, "{s}.json", .{sanitized});
-                    defer allocator.free(target);
-                    const full = try std.fs.path.join(allocator, &[_][]const u8{ dep_dir, target });
-                    defer allocator.free(full);
-                    if (utils.pathExists(io, full)) app.deprecated = true;
-                }
-            }
-
-            // manifest 检查：latest_version / removed / outdated / missing_deps
-            if (check_manifest) {
-                try fillManifestStatus(allocator, io, p, &app, force_update, update_nightly);
-            } else if (app.version) |v| {
-                app.latest_version = try allocator.dupe(u8, v);
-            }
-
-            try apps.append(app);
-            debug.log("app {s} v={?s} latest={?s} outdated={} removed={}\n", .{
-                name, app.version, app.latest_version, app.outdated, app.removed,
-            });
+            allocator.free(out);
+            return err;
         }
     }
 
@@ -189,7 +258,7 @@ pub fn buildInternal(
 
     return .{
         .allocator = allocator,
-        .apps = try apps.toOwnedSlice(),
+        .apps = out,
         .buckets = bucket_names,
     };
 }

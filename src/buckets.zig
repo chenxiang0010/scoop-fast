@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const utils = @import("utils.zig");
+const win32 = @import("win32.zig");
 const paths_mod = @import("paths.zig");
 const Manifest = @import("manifest.zig").Manifest;
 
@@ -52,7 +53,16 @@ pub fn manifestPath(
 
     // 先看当前层
     const direct = try std.fs.path.join(allocator, &[_][]const u8{ dir_path, target });
-    if (utils.pathExists(io, direct)) return direct;
+    if (utils.pathExists(io, direct)) {
+        // Windows 大小写不敏感：拼出来的路径大小写可能和磁盘上不一致。
+        // git 的 pathspec 区分大小写，传错大小写 git log 查不到这条文件的提交。
+        if (win32.realFileName(allocator, direct)) |real| {
+            defer allocator.free(real);
+            allocator.free(direct);
+            return try std.fs.path.join(allocator, &[_][]const u8{ dir_path, real });
+        }
+        return direct;
+    }
     allocator.free(direct);
 
     // 再递归（深度上限 3，够覆盖 bucket 的常见布局）
@@ -85,7 +95,8 @@ fn searchRecursive(
             try subdirs.append(try std.fs.path.join(allocator, &[_][]const u8{ dir_path, entry.name }));
             continue;
         }
-        if (!std.mem.eql(u8, entry.name, target)) continue;
+        // Windows 文件名大小写不敏感，必须忽略大小写比较
+        if (!std.ascii.eqlIgnoreCase(entry.name, target)) continue;
         return try std.fs.path.join(allocator, &[_][]const u8{ dir_path, entry.name });
     }
 

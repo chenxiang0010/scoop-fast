@@ -44,6 +44,42 @@ pub fn isDirectory(path: []const u8) bool {
     return (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+/// FindFirstFileW 的返回结构（WIN32_FIND_DATAW）。
+pub const WIN32_FIND_DATAW = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: [8]u8,
+    ftLastAccessTime: [8]u8,
+    ftLastWriteTime: [8]u8,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [260]u16,
+    cAlternateFileName: [14]u16,
+};
+
+extern "kernel32" fn FindFirstFileW(lpFileName: [*:0]const u16, lpFindFileData: *WIN32_FIND_DATAW) callconv(.winapi) *anyopaque;
+extern "kernel32" fn FindClose(hFindFile: *anyopaque) callconv(.winapi) i32;
+
+/// 取路径在磁盘上的真实文件名（保留原始大小写）。
+///
+/// Windows 文件系统大小写不敏感，自己拼出来的路径大小写可能和磁盘不一致；
+/// git 的 pathspec 区分大小写，传错大小写 git log 就查不到这条文件的提交。
+pub fn realFileName(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    if (comptime !is_windows) return null;
+    var buf: [std.fs.max_path_bytes]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(&buf, path) catch return null;
+    if (len >= buf.len) return null;
+    buf[len] = 0;
+    var data: WIN32_FIND_DATAW = undefined;
+    const h = FindFirstFileW(@ptrCast(&buf), &data);
+    // INVALID_HANDLE_VALUE == -1
+    if (@intFromPtr(h) == std.math.maxInt(usize)) return null;
+    _ = FindClose(h);
+    const name_len = std.mem.indexOfScalar(u16, &data.cFileName, 0) orelse data.cFileName.len;
+    return std.unicode.utf16LeToUtf8Alloc(allocator, data.cFileName[0..name_len]) catch null;
+}
+
 /// Windows 的 SYSTEMTIME 结构。
 pub const SYSTEMTIME = extern struct {
     year: u16,

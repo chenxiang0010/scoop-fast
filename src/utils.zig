@@ -57,6 +57,26 @@ pub fn readFileOwned(allocator: std.mem.Allocator, io: std.Io, path: []const u8,
     return std.Io.Dir.readFileAlloc(.cwd(), io, path, allocator, .limited(limit));
 }
 
+/// 把整个文件读进调用方给的缓冲区，返回实际读到的切片。
+///
+/// 比 readFileAlloc 快在两点：先 stat 拿到准确大小，一次 read 读完，
+/// 不经过「空 ArrayList 反复扩容」那条路径（search 要读 3.8 万个文件）。
+/// 文件大于缓冲区、或不是普通文件时返回 null，调用方走分配路径。
+pub fn readFileIntoBuffer(io: std.Io, path: []const u8, buf: []u8) ?[]u8 {
+    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+
+    const st = file.stat(io) catch return null;
+    if (st.kind != .file) return null;
+    if (st.size > buf.len) return null;
+
+    const size: usize = @intCast(st.size);
+    if (size == 0) return buf[0..0];
+
+    _ = file.readPositionalAll(io, buf[0..size], 0) catch return null;
+    return buf[0..size];
+}
+
 /// 文件/目录是否存在。
 ///
 /// Windows 上走 GetFileAttributesW：std.Io.Dir.statFile 会打开文件，

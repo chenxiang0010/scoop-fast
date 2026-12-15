@@ -1,11 +1,13 @@
 //! scoop search 的 Zig 实现。
 //!
-//! 参考 shilangyu/scoop-search 的结构（bucket 并行 + 每个 bucket 内部再并行），
-//! 语义对齐 libexec/scoop-search.ps1 的本地搜索部分：
+//! 参考 shilangyu/scoop-search 的结构，语义对齐 libexec/scoop-search.ps1 的本地搜索部分：
 //!   - 查询按 PowerShell 的 `Regex`（IgnoreCase）解释
 //!   - 先匹配 app 名；名字不中时再匹配 manifest 里 bin 的文件名/别名
 //!   - 命中 bin 时输出 Binaries 列（多个用 " | " 连接）
 //!   - 有结果时先打印 "Results from local buckets..."
+//!
+//! 并行策略：先把所有 bucket 的 manifest 文件收集成一张扁平列表，再按文件并行匹配。
+//! 早先是按 bucket 并行，但 cmontage + spc 占了 84% 的文件，16 核只用得上 2 核。
 //!
 //! 差异：不复刻 search_remotes（要 GitHub API，且只在本地零命中时才跑）。
 
@@ -56,49 +58,75 @@ pub fn run(
         allocator.free(names);
     }
 
-    // 每个 bucket 一份结果槽，并行写互不干扰
-    const slots = try allocator.alloc(scan_bucket.Slot, names.len);
-    defer allocator.free(slots);
-    for (slots) |*s| s.* = scan_bucket.Slot.init(allocator);
+    // 第一阶段：每个 bucket 一个任务，只 readdir 收集 *.json（不读文件内容）
+    const lists = try allocator.alloc(std.array_list.Managed(scan_bucket.FileRef), names.len);
+    defer allocator.free(lists);
+    for (lists) |*l| l.* = std.array_list.Managed(scan_bucket.FileRef).init(allocator);
 
-    var ctx = scan_bucket.Ctx{
+    var collect_ctx = scan_bucket.CollectCtx{
         .allocator = allocator,
         .io = io,
         .p = p,
-        .pattern = &pattern,
         .names = names,
-        .slots = slots,
+        .lists = lists,
         .debug = debug,
     };
-    try parallel.forEach(allocator, names.len, &ctx, scan_bucket.runOne);
+    try parallel.forEach(allocator, names.len, &collect_ctx, scan_bucket.collect);
 
-    // 汇总：按 bucket 顺序拼接，bucket 内按名字排序（对齐 scoop-search 的 sortMatches）
+    // 第二阶段：扁平化成一张文件表，顺序 = bucket 顺序 + bucket 内枚举顺序
+    var files = std.array_list.Managed(scan_bucket.FileRef).init(allocator);
+    defer {
+        for (files.items) |f| allocator.free(f.path);
+        files.deinit();
+    }
+    for (lists) |*l| {
+        try files.appendSlice(l.items);
+        l.deinit();
+    }
+
+    // 第三阶段：按文件并行匹配，每个下标只写一次
+    const results = try allocator.alloc(?Hit, files.items.len);
+    for (results) |*r| r.* = null;
+    defer {
+        for (results) |*r| if (r.*) |*h| h.deinit(allocator);
+        allocator.free(results);
+    }
+
+    var match_ctx = scan_bucket.MatchCtx{
+        .allocator = allocator,
+        .io = io,
+        .pattern = &pattern,
+        .files = files.items,
+        .results = results,
+    };
+    try parallel.forEach(allocator, files.items.len, &match_ctx, scan_bucket.matchFile);
+
+    // 汇总：按文件表顺序输出（与原生一致）
     var total: usize = 0;
-    for (slots) |*s| total += s.hits.items.len;
+    for (results) |r| {
+        if (r != null) total += 1;
+    }
 
     var items = std.Io.Writer.Allocating.init(allocator);
     defer items.deinit();
     const w = &items.writer;
     try w.writeAll("[");
     var first = true;
-    for (slots) |*s| {
-        for (s.hits.items) |h| {
-            if (!first) try w.writeAll(",");
-            first = false;
-            try w.writeAll("{\"Name\":");
-            try json.writeJsonString(w, h.name);
-            try w.writeAll(",\"Version\":");
-            try json.writeJsonString(w, h.version);
-            try w.writeAll(",\"Source\":");
-            try json.writeJsonString(w, h.source);
-            try w.writeAll(",\"Binaries\":");
-            try json.writeJsonString(w, h.binaries);
-            try w.writeAll("}");
-        }
+    for (results, 0..) |r, i| {
+        const h = r orelse continue;
+        if (!first) try w.writeAll(",");
+        first = false;
+        try w.writeAll("{\"Name\":");
+        try json.writeJsonString(w, h.name);
+        try w.writeAll(",\"Version\":");
+        try json.writeJsonString(w, h.version);
+        try w.writeAll(",\"Source\":");
+        try json.writeJsonString(w, names[files.items[i].bucket_idx]);
+        try w.writeAll(",\"Binaries\":");
+        try json.writeJsonString(w, h.binaries);
+        try w.writeAll("}");
     }
     try w.writeAll("]");
-
-    for (slots) |*s| s.deinit();
 
     if (total == 0) {
         try json.writeFailure(out, "no matches found");

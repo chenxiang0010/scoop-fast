@@ -42,6 +42,18 @@ zig fmt .                 # 提交前必须跑
 - `search` 遍历 bucket 时**不能排序**，原生按文件枚举顺序输出。
 - `search` 跳过 `deprecated` 目录、非 `.json`、`.` 开头的隐藏文件。
 
+## 性能约定
+
+- `search` 按**文件**并行（`parallel.forEach` 遍历扁平文件表），不是按 bucket ——
+  cmontage + spc 占 84% 的文件，按 bucket 并行只用得上 2 个核。
+  输出顺序靠「收集顺序 = bucket 顺序 + 枚举顺序」保证，**不要排序**。
+- `search` 的耗时几乎全在「打开并读 3.8 万个文件」（55 MB），正则本身很便宜。
+- `scan.buildInternal` 先 readdir 收集 app 名，再按 app 并行读 install.json / manifest。
+- `export` 每个 bucket 一个任务并行写进各自缓冲区，再按原顺序拼回去。
+- `status` 把本地扫描放在独立线程与网络 fetch 重叠（`git fetch` 只动 .git，不改工作区文件）。
+- `install_info.readVersionOnly` 用 `std.json.Scanner` 只取顶层 version，别改回全量 parse。
+- `git.currentBranch` 优先直接读 `.git/HEAD`，读不到才回退 `git branch --show-current`。
+
 ## 校验脚本
 
 `scripts/benchmark.ps1` 计时对比，`scripts/diff-parity.ps1 -AllApps` 逐字段对比。

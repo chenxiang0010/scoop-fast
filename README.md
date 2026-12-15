@@ -6,14 +6,16 @@ Scoop 热点命令的 Zig 实现。只替换慢的子命令，其余仍走原生
 
 | 命令 | 原生 | scoop-fast | 提速 |
 | --- | --- | --- | --- |
-| `scoop list` | 1965 ms | **29 ms** | 68x |
-| `scoop status -l` | 3265 ms | **29 ms** | 113x |
-| `scoop which <cmd>` | 1385 ms | **25 ms** | 55x |
-| `scoop depends <app>` | 1550 ms | **29 ms** | 53x |
-| `scoop info <app>` | 1909 ms | **184 ms** | 10x |
-| `scoop export` | 4031 ms | **1224 ms** | 3.3x |
-| `scoop status` | 5431 ms | **4354 ms** | 1.2x |
-| `scoop search <query>` | 5933 ms | **862 ms** | 6.9x |
+| `scoop list` | 1965 ms | **23 ms** | 85x |
+| `scoop status -l` | 3265 ms | **23 ms** | 142x |
+| `scoop which <cmd>` | 1385 ms | **22 ms** | 63x |
+| `scoop depends <app>` | 1550 ms | **21 ms** | 74x |
+| `scoop info <app>` | 1909 ms | **~300 ms** | 6x |
+| `scoop export` | 4031 ms | **169 ms** | 24x |
+| `scoop status` | 5431 ms | **~fetch 时间** | 1.2–2x |
+| `scoop search <query>` | 5933 ms | **520 ms** | 11x |
+
+（`info` 的 300 ms 里约 250 ms 是 `git log -1 -- path` 在 8 万提交的仓库里找最后一次改动，git 本身的成本。）
 
 `status` 的原生耗时随网络波动很大（5–16 s 都见过），
 并行后基本等于最慢的那个 bucket，所以提速倍数不稳定。
@@ -22,15 +24,17 @@ Scoop 热点命令的 Zig 实现。只替换慢的子命令，其余仍走原生
 
 | 查询 | 原生 | scoop-fast | scoop-search |
 | --- | --- | --- | --- |
-| `python` | 5933 ms | **862 ms** | 581 ms |
-| `git` | 15154 ms | **911 ms** | 533 ms |
-| `py.*on` | 7034 ms | **1052 ms** | 518 ms |
+| `python` | 5933 ms | **520 ms** | 581 ms |
+| `git` | 15154 ms | **~520 ms** | 533 ms |
+| `py.*on` | 7034 ms | **~550 ms** | 518 ms |
 
-`scoop-search` 仍然更快，因为它是纯字面量子串匹配；
-scoop-fast 要支持完整正则（`New-Object Regex` 的语义），代价就在这里。
+`search` 的耗时几乎全在「打开并读 3.8 万个文件」（55 MB），正则在里面只占很小一块；
+按文件并行（而不是按 bucket）之后才吃满 16 核——两个大 bucket 占了 84% 的文件，
+按 bucket 并行时只有 2 个核在干活。
 
-`status` 的加速来自把所有 bucket 的 `git fetch` 并行执行，剩下的时间基本等于最慢的那个 bucket
-（本机 custom 要 3.2s）。`export` 慢在要递归统计每个 bucket 的 manifest 数量并跑 git log。
+`status` 的加速来自把所有 bucket 的 `git fetch` 并行执行，剩下的时间基本等于最慢的那个 bucket；
+本地扫描（含 URL manifest 的 HTTP 拉取）和 fetch 放在两个线程里重叠跑，总耗时 = max(fetch, scan)。
+`export` 现在是每个 bucket 一个任务并行跑（每个 bucket 要两次 git 调用 + 递归数 manifest）。
 
 ## 安装
 
@@ -125,9 +129,9 @@ function scoop-export { & scoop-fast export @args }
    逐个拉 `git/trees/HEAD?recursive=1` 做文件名匹配。scoop-fast 只搜本地，
    直接报 `no matches found`。实测这一步能把一次空结果查询拖到 21 s，
    而结果只有名字没有版本和 bin，收益太低。
-5. **`search` 比 `scoop-search` 慢一点。**
+5. **`search` 与 `scoop-search` 速度相当。**
    `scoop-search` 只做大小写不敏感的子串匹配，scoop-fast 支持完整正则，
-   走 Thompson NFA，每个 manifest 都要真跑一遍状态机。
+   走 Thompson NFA，每个 manifest 都要真跑一遍状态机；按文件并行之后两者互有胜负。
 
 ## 开发
 

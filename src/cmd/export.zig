@@ -18,6 +18,32 @@ const arch = @import("../arch.zig");
 const json = @import("../out/json.zig");
 const pretty = @import("../out/pretty_json.zig");
 const ts = @import("../ts.zig");
+const parallel = @import("../parallel.zig");
+
+/// 并行写 bucket 时的任务上下文。
+const BucketJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    buckets_dir: []const u8,
+    names: []const []const u8,
+    user_home: []const u8,
+    has_git: bool,
+    bufs: []std.Io.Writer.Allocating,
+    failed: []bool,
+};
+
+/// 写第 i 个 bucket 到自己的缓冲区（在线程里跑）。
+fn writeBucketJob(job: *BucketJob, i: usize) void {
+    const allocator = job.allocator;
+    const root_dir = std.fs.path.join(allocator, &[_][]const u8{ job.buckets_dir, job.names[i] }) catch {
+        job.failed[i] = true;
+        return;
+    };
+    defer allocator.free(root_dir);
+    writeBucket(allocator, job.io, &job.bufs[i].writer, job.names[i], root_dir, job.user_home, job.has_git) catch {
+        job.failed[i] = true;
+    };
+}
 
 /// 需要从配置里剔除的机器相关字段。
 const stripped_config_keys = [_][]const u8{ "last_update", "root_path", "global_path", "cache_path", "alias" };
@@ -94,17 +120,19 @@ fn writeBucket(
     const is_repo = utils.pathExists(io, root_dir) and utils.pathExists(io, git_dir);
 
     if (is_repo and has_git) {
-        var res = git.run(allocator, io, root_dir, &[_][]const u8{ "config", "remote.origin.url" }) catch null;
-        if (res) |*r| {
-            defer r.deinit(allocator);
-            const url = std.mem.trim(u8, r.stdout, " \r\n");
-            if (r.ok() and url.len > 0) {
-                try json.writeJsonString(w, url);
-            } else {
-                const fp = try friendlyPath(allocator, user_home, root_dir);
-                defer allocator.free(fp);
-                try json.writeJsonString(w, fp);
+        // 先直接读 .git/config，省一次 git 进程启动（~60ms）；读不到再回退 git config
+        var url_owned: ?[]u8 = git.readOriginUrl(allocator, io, root_dir);
+        defer if (url_owned) |u| allocator.free(u);
+        if (url_owned == null) {
+            var res = git.run(allocator, io, root_dir, &[_][]const u8{ "config", "remote.origin.url" }) catch null;
+            if (res) |*r| {
+                defer r.deinit(allocator);
+                const url = std.mem.trim(u8, r.stdout, " \r\n");
+                if (r.ok() and url.len > 0) url_owned = try allocator.dupe(u8, url);
             }
+        }
+        if (url_owned) |u| {
+            try json.writeJsonString(w, u);
         } else {
             const fp = try friendlyPath(allocator, user_home, root_dir);
             defer allocator.free(fp);
@@ -239,12 +267,36 @@ pub fn run(
         for (bucket_names) |b| allocator.free(b);
         allocator.free(bucket_names);
     }
+    // 每个 bucket 要跑两次 git（remote url + 最后一次提交时间）+ 递归数 manifest，
+    // 串行 10 个 bucket 要 ~1 秒；这里按 bucket 并行写进各自的缓冲区再拼回顺序。
     if (bucket_names.len > 0) try wr.writeAll("\r\n        ");
-    for (bucket_names, 0..) |name, i| {
-        if (i > 0) try wr.writeAll(",\r\n        ");
-        const root_dir = try std.fs.path.join(allocator, &[_][]const u8{ p.buckets, name });
-        defer allocator.free(root_dir);
-        try writeBucket(allocator, io, wr, name, root_dir, user_home, has_git);
+    if (bucket_names.len > 0) {
+        const bufs = try allocator.alloc(std.Io.Writer.Allocating, bucket_names.len);
+        for (bufs) |*b| b.* = std.Io.Writer.Allocating.init(allocator);
+        defer {
+            for (bufs) |*b| b.deinit();
+            allocator.free(bufs);
+        }
+        const failed = try allocator.alloc(bool, bucket_names.len);
+        defer allocator.free(failed);
+        for (failed) |*f| f.* = false;
+
+        var job = BucketJob{
+            .allocator = allocator,
+            .io = io,
+            .buckets_dir = p.buckets,
+            .names = bucket_names,
+            .user_home = user_home,
+            .has_git = has_git,
+            .bufs = bufs,
+            .failed = failed,
+        };
+        try parallel.forEach(allocator, bucket_names.len, &job, writeBucketJob);
+        for (failed, 0..) |f, i| {
+            if (f) return error.ExportBucketFailed;
+            if (i > 0) try wr.writeAll(",\r\n        ");
+            try wr.writeAll(bufs[i].written());
+        }
     }
     if (bucket_names.len > 0) try wr.writeAll("\r\n    ");
     try wr.writeAll("],\r\n");

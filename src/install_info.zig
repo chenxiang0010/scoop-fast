@@ -170,6 +170,50 @@ pub fn installedVersions(allocator: std.mem.Allocator, io: std.Io, app_dir: []co
     return out.toOwnedSlice();
 }
 
+/// 只从 manifest 文件里取顶层 "version"，不建完整 AST。
+/// list / status -l / depends 每次要读 80 多个 scoop-manifest.json，
+/// 只为拿一个 version 字段，全量 parse 太浪费。
+fn readVersionOnly(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    const content = utils.readFileOwned(allocator, io, path, 32 << 20) catch return null;
+    defer allocator.free(content);
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, content);
+    defer scanner.deinit();
+
+    const first = scanner.next() catch return null;
+    if (first != .object_begin) return null;
+
+    while (true) {
+        switch (scanner.peekNextTokenType() catch return null) {
+            .object_end => return null,
+            .string => {},
+            else => return null,
+        }
+        const key_tok = scanner.nextAllocMax(allocator, .alloc_if_needed, 4 * 1024 * 1024) catch return null;
+        const key = switch (key_tok) {
+            .string => |s| allocator.dupe(u8, s) catch return null,
+            .allocated_string => |s| s,
+            else => return null,
+        };
+        defer allocator.free(key);
+
+        if (std.mem.eql(u8, key, "version")) {
+            const vt = scanner.peekNextTokenType() catch return null;
+            if (vt != .string) {
+                scanner.skipValue() catch return null;
+                continue;
+            }
+            const vtok = scanner.nextAllocMax(allocator, .alloc_if_needed, 4 * 1024 * 1024) catch return null;
+            return switch (vtok) {
+                .string => |s| allocator.dupe(u8, s) catch null,
+                .allocated_string => |s| s,
+                else => null,
+            };
+        }
+        scanner.skipValue() catch return null;
+    }
+}
+
 /// 选择当前版本。对齐 Select-CurrentVersion：
 ///   1. 读 current/scoop-manifest.json（回退 manifest.json）的 version
 ///   2. nightly 时取 current 链接目标目录名
@@ -187,19 +231,11 @@ pub fn selectCurrentVersion(
         const mp = try std.fs.path.join(allocator, &[_][]const u8{ current_dir, "scoop-manifest.json" });
         defer allocator.free(mp);
 
-        var version: ?[]const u8 = null;
-        if (try @import("manifest.zig").loadFromFile(allocator, io, mp)) |m| {
-            var mm = m;
-            defer mm.deinit();
-            if (mm.str("version")) |v| version = try allocator.dupe(u8, v);
-        } else {
+        var version: ?[]const u8 = readVersionOnly(allocator, io, mp);
+        if (version == null) {
             const mp2 = try std.fs.path.join(allocator, &[_][]const u8{ current_dir, "manifest.json" });
             defer allocator.free(mp2);
-            if (try @import("manifest.zig").loadFromFile(allocator, io, mp2)) |m| {
-                var mm = m;
-                defer mm.deinit();
-                if (mm.str("version")) |v| version = try allocator.dupe(u8, v);
-            }
+            version = readVersionOnly(allocator, io, mp2);
         }
 
         if (version) |v| {

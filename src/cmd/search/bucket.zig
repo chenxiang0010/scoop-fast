@@ -1,10 +1,9 @@
-//! 扫描单个 bucket。参考 scoop-search 的 searchBucket：
-//! 遍历目录里的 manifest，名字命中就直接记一条；
-//! 名字不中再看 bin 的文件名/别名是否命中。
+//! 扫描单个 bucket：先把 manifest 文件收集成扁平列表，再按文件并行匹配。
 //!
-//! 与参考实现的差异：这里用「每个 bucket 一个字符串池」代替
-//! 「每线程独立分配器」，因为 bucket 数远小于 manifest 数，
-//! 池子少且生命周期清晰，回收更简单。
+//! 为什么不再按 bucket 并行：10 个 bucket 里 cmontage(18854) + spc(13006) 占了 84%
+//! 的文件，16 核只用得上 2 核。改成「收集 → 扁平化 → 按文件并行」后每核负载才均匀。
+//!
+//! 输出顺序必须与原生一致：bucket 顺序 + bucket 内枚举顺序（不排序）。
 
 const std = @import("std");
 const utils = @import("../../utils.zig");
@@ -14,48 +13,39 @@ const regex = @import("../../regex.zig");
 const fields_mod = @import("fields.zig");
 const extractFields = fields_mod.extract;
 
-/// 一条搜索结果。
+/// 一条搜索结果。字符串各自独立分配，由调用方释放。
 pub const Hit = struct {
-    name: []const u8,
-    version: []const u8,
-    source: []const u8,
-    /// bin 命中的文件名，多个用 " | " 连接；名字命中时为空
-    binaries: []const u8,
-};
+    name: []u8,
+    version: []u8,
+    /// bin 命中的文件名，多个用 " | " 连接；名字命中时为空串
+    binaries: []u8,
 
-/// 单个 bucket 的结果槽。
-pub const Slot = struct {
-    hits: std.array_list.Managed(Hit),
-    /// 本 bucket 分配的所有字符串，统一在这里释放
-    pool: std.array_list.Managed([]u8),
-
-    pub fn init(allocator: std.mem.Allocator) Slot {
-        return .{
-            .hits = std.array_list.Managed(Hit).init(allocator),
-            .pool = std.array_list.Managed([]u8).init(allocator),
-        };
-    }
-
-    pub fn deinit(self: *Slot) void {
-        for (self.pool.items) |s| self.hits.allocator.free(s);
-        self.pool.deinit();
-        self.hits.deinit();
+    /// 释放三个字段。
+    pub fn deinit(self: *Hit, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.version);
+        allocator.free(self.binaries);
     }
 };
 
-/// 并行扫描的上下文。
-pub const Ctx = struct {
+/// 一个待匹配的 manifest 文件。
+pub const FileRef = struct {
+    bucket_idx: u32,
+    path: []u8,
+};
+
+/// 收集阶段的上下文。
+pub const CollectCtx = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     p: paths_mod.Paths,
-    pattern: *const regex.Pattern,
     names: [][]const u8,
-    slots: []Slot,
+    lists: []std.array_list.Managed(FileRef),
     debug: utils.DebugLogger,
 };
 
-/// 扫描第 idx 个 bucket（在线程里跑）。
-pub fn runOne(ctx: *Ctx, idx: usize) void {
+/// 收集第 idx 个 bucket 下所有 manifest 文件（只 readdir，不读文件内容）。
+pub fn collect(ctx: *CollectCtx, idx: usize) void {
     const allocator = ctx.allocator;
     const io = ctx.io;
     const bucket_name = ctx.names[idx];
@@ -66,12 +56,11 @@ pub fn runOne(ctx: *Ctx, idx: usize) void {
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);
 
-    // 不排序：原生 scoop search 按文件枚举顺序输出，排序反而会造成差异
-    walk(ctx, idx, dir_path, &dir, 0);
+    walkCollect(ctx, idx, dir_path, &dir, 0);
 }
 
-/// 递归遍历目录。深度上限与 buckets.manifestPath 一致。
-fn walk(ctx: *Ctx, idx: usize, dir_path: []const u8, dir: *std.Io.Dir, depth: usize) void {
+/// 递归收集 *.json。不排序：原生 scoop search 按文件枚举顺序输出，排序反而会造成差异。
+fn walkCollect(ctx: *CollectCtx, idx: usize, dir_path: []const u8, dir: *std.Io.Dir, depth: usize) void {
     if (depth > 3) return;
     const allocator = ctx.allocator;
     const io = ctx.io;
@@ -96,48 +85,77 @@ fn walk(ctx: *Ctx, idx: usize, dir_path: []const u8, dir: *std.Io.Dir, depth: us
         if (entry.name.len > 0 and entry.name[0] == '.') continue;
 
         const full = std.fs.path.join(allocator, &[_][]const u8{ dir_path, entry.name }) catch continue;
-        defer allocator.free(full);
-        matchOne(ctx, idx, full, entry.name[0 .. entry.name.len - 5]) catch continue;
+        ctx.lists[idx].append(.{ .bucket_idx = @intCast(idx), .path = full }) catch allocator.free(full);
     }
 
     for (subdirs.items) |sd| {
         var sub = std.Io.Dir.openDirAbsolute(io, sd, .{ .iterate = true }) catch continue;
         defer sub.close(io);
-        walk(ctx, idx, sd, &sub, depth + 1);
+        walkCollect(ctx, idx, sd, &sub, depth + 1);
     }
 }
 
-/// 判断一个 manifest 是否命中，命中就记一条。
+/// 匹配阶段的上下文。
+pub const MatchCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    pattern: *const regex.Pattern,
+    files: []const FileRef,
+    results: []?Hit,
+};
+
+/// 匹配第 i 个文件，结果写进 results[i]（每个下标只被一个线程写，无需加锁）。
+pub fn matchFile(ctx: *MatchCtx, i: usize) void {
+    ctx.results[i] = matchOne(ctx, ctx.files[i]) catch null;
+}
+
+/// 判断一个 manifest 是否命中，命中就返回 Hit。
 ///
 /// 严格对齐 search_bucket 的判定顺序：
 ///   1. 名字和整份 JSON 文本都不匹配 -> 直接跳过（不做 bin 匹配）
 ///   2. 名字匹配 -> 记一条，Binaries 留空
 ///   3. 否则看顶层 bin 的文件名与别名（**只看顶层，不做 arch_specific**）
-fn matchOne(ctx: *Ctx, idx: usize, path: []const u8, app_name: []const u8) !void {
+fn matchOne(ctx: *MatchCtx, file: FileRef) !?Hit {
     const allocator = ctx.allocator;
     const io = ctx.io;
 
-    const content = utils.readFileOwned(allocator, io, path, 16 * 1024 * 1024) catch return;
-    defer allocator.free(content);
+    // 绝大多数 manifest 都远小于 64KB：先读进栈缓冲区，省掉每文件一次分配
+    // 和 ArrayList 的逐次扩容（search 要读 3.8 万个文件）。超大的才回退到分配路径。
+    // 实测 manifest 大小 p99 = 6.2KB，16KB 能覆盖 99.8% 的文件；
+    // 缓冲区太大反而会在 Windows 上触发 __chkstk 逐页探测。
+    var stack_buf: [16 * 1024]u8 = undefined;
+    var owned_content: ?[]u8 = null;
+    defer if (owned_content) |c| allocator.free(c);
+    const content = utils.readFileIntoBuffer(io, file.path, &stack_buf) orelse blk: {
+        owned_content = utils.readFileOwned(allocator, io, file.path, 16 * 1024 * 1024) catch return null;
+        break :blk owned_content.?;
+    };
+
+    // 文件名去掉 ".json" 就是 app 名
+    const base = std.fs.path.basename(file.path);
+    const app_name = base[0 .. base.len - 5];
 
     const name_hit = ctx.pattern.match(app_name);
     // 原生的 content 匹配是在整份 JSON 文本上跑正则，包含键名与 URL
-    if (!name_hit and !ctx.pattern.match(content)) return;
+    if (!name_hit and !ctx.pattern.match(content)) return null;
 
     // 只按需提取 version 与 bin，不建完整 AST —— 3.8 万个 manifest
     // 全量 parse 会慢一倍以上。
-    var fields = extractFields(allocator, content) catch return;
+    var fields = extractFields(allocator, content) catch return null;
     defer fields.deinit();
 
     const version = fields.version orelse "";
 
     if (name_hit) {
-        try record(ctx, idx, app_name, version, "");
-        return;
+        return Hit{
+            .name = try allocator.dupe(u8, app_name),
+            .version = try allocator.dupe(u8, version),
+            .binaries = try allocator.dupe(u8, ""),
+        };
     }
 
     // 名字不中：检查顶层 bin（对齐 bin_match_json，不查 architecture.<arch>.bin）
-    const bin_field = fields.bin orelse return;
+    const bin_field = fields.bin orelse return null;
 
     var matched = std.array_list.Managed([]const u8).init(allocator);
     defer matched.deinit();
@@ -170,16 +188,20 @@ fn matchOne(ctx: *Ctx, idx: usize, path: []const u8, app_name: []const u8) !void
             }
         },
     }
-    if (matched.items.len == 0) return;
+    if (matched.items.len == 0) return null;
 
     const joined = try std.mem.join(allocator, " | ", matched.items);
-    try record(ctx, idx, app_name, version, joined);
+    return Hit{
+        .name = try allocator.dupe(u8, app_name),
+        .version = try allocator.dupe(u8, version),
+        .binaries = joined,
+    };
 }
 
 /// 单个 bin 路径：用去掉扩展名的文件名匹配，命中则记录带扩展名的文件名。
 /// 对齐 bin_match_json 里的 `GetFileNameWithoutExtension(...) -match $query` + `GetFileName(...)`。
 fn matchBinString(
-    ctx: *Ctx,
+    ctx: *MatchCtx,
     allocator: std.mem.Allocator,
     bin: []const u8,
     matched: *std.array_list.Managed([]const u8),
@@ -192,27 +214,4 @@ fn matchBinString(
     try owned.append(dup);
     try matched.append(dup);
     return true;
-}
-
-/// 往结果槽里记一条，所有字符串都进本 bucket 的池子。
-fn record(ctx: *Ctx, idx: usize, app_name: []const u8, version: []const u8, binaries: []const u8) !void {
-    const allocator = ctx.allocator;
-    const slot = &ctx.slots[idx];
-    const name_dup = try allocator.dupe(u8, app_name);
-    try slot.pool.append(name_dup);
-    const version_dup = try allocator.dupe(u8, version);
-    try slot.pool.append(version_dup);
-    const source_dup = try allocator.dupe(u8, ctx.names[idx]);
-    try slot.pool.append(source_dup);
-    var bin_dup: []u8 = &.{};
-    if (binaries.len > 0) {
-        bin_dup = try allocator.dupe(u8, binaries);
-        try slot.pool.append(bin_dup);
-    }
-    try slot.hits.append(.{
-        .name = name_dup,
-        .version = version_dup,
-        .source = source_dup,
-        .binaries = bin_dup,
-    });
 }

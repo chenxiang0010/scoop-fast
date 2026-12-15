@@ -62,6 +62,29 @@ const CheckCtx = struct {
     results: []RepoStatus,
 };
 
+/// 后台扫描已安装应用的上下文。
+/// status 里本地扫描和网络 fetch 互不依赖（fetch 只动 .git，不改工作区文件），
+/// 所以放两个线程并行跑，总耗时 = max(fetch, scan) 而不是两者相加。
+const ScanJob = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    p: paths_mod.Paths,
+    root: env.Root,
+    debug: utils.DebugLogger,
+    check_manifest: bool,
+    index: ?scan.Index = null,
+    err: ?anyerror = null,
+
+    /// 在线程里跑 scan.buildInternal。
+    fn run(self: *ScanJob) void {
+        if (scan.buildInternal(self.allocator, self.io, self.p, self.root, self.debug, self.check_manifest)) |idx| {
+            self.index = idx;
+        } else |e| {
+            self.err = e;
+        }
+    }
+};
+
 /// 检查所有仓库（scoop 自身 + 全部 bucket），并行执行。
 fn checkAllRepos(
     allocator: std.mem.Allocator,
@@ -176,6 +199,20 @@ pub fn run(
     const has_git = hasGit(allocator, io, environ);
     if (!has_git) local_only = true;
 
+    // 本地扫描放到另一个线程，和下面的网络 fetch 并行
+    var scan_job = ScanJob{
+        .allocator = allocator,
+        .io = io,
+        .p = p,
+        .root = root,
+        .debug = debug,
+        .check_manifest = !local_only,
+    };
+    var scan_thread: ?std.Thread = null;
+    if (!local_only) {
+        scan_thread = std.Thread.spawn(.{}, ScanJob.run, .{&scan_job}) catch null;
+    }
+
     // 远程检查（并行）
     var scoop_behind = false;
     var buckets_behind = false;
@@ -186,7 +223,10 @@ pub fn run(
             for (bucket_names) |b| allocator.free(b);
             allocator.free(bucket_names);
         }
-        const res = try checkAllRepos(allocator, io, p, bucket_names, debug);
+        const res = checkAllRepos(allocator, io, p, bucket_names, debug) catch |e| {
+            if (scan_thread) |t| t.join();
+            return e;
+        };
         scoop_behind = res.scoop_behind;
         buckets_behind = res.buckets_behind;
         network_failure = res.network_failure;
@@ -203,8 +243,10 @@ pub fn run(
         try preamble.append(.{ .text = "Scoop is up to date.", .color = .green });
     }
 
-    // 本地应用状态（本地模式不检查 manifest 远程状态）
-    var index = try scan.buildInternal(allocator, io, p, root, debug, !local_only);
+    // 等本地扫描结束（本地模式没起线程，这里同步跑）
+    if (scan_thread) |t| t.join() else scan_job.run();
+    if (scan_job.err) |e| return e;
+    var index = scan_job.index.?;
     defer index.deinit();
 
     var allocating = std.Io.Writer.Allocating.init(allocator);

@@ -1,6 +1,6 @@
 .{
     .name = .scoop_fast,
-    .version = "0.1.3",
+    .version = "0.1.4",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x5a6ca694b7e6ff99,
     .dependencies = .{},

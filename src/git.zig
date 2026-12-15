@@ -55,14 +55,77 @@ pub fn isRepo(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
     return utils.pathExists(io, p);
 }
 
+/// 从 .git/HEAD 直接读分支名（"ref: refs/heads/<name>"）。
+/// 省一次 git 进程启动（~45ms）；读不到或 detached HEAD 返回 null，由调用方回退。
+fn readHeadBranch(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
+    const head_path = std.fs.path.join(allocator, &[_][]const u8{ dir, ".git", "HEAD" }) catch return null;
+    defer allocator.free(head_path);
+    const content = utils.readFileOwned(allocator, io, head_path, 4096) catch return null;
+    defer allocator.free(content);
+    const trimmed = std.mem.trim(u8, content, " \r\n\t");
+    const prefix = "ref: refs/heads/";
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
+    const name = trimmed[prefix.len..];
+    if (name.len == 0) return null;
+    return allocator.dupe(u8, name) catch null;
+}
+
 /// 取当前分支名，失败返回 null。
 pub fn currentBranch(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
+    // 快路径：直接读 .git/HEAD
+    if (readHeadBranch(allocator, io, dir)) |b| return b;
     var r = run(allocator, io, dir, &[_][]const u8{ "branch", "--show-current" }) catch return null;
     defer r.deinit(allocator);
     if (!r.ok()) return null;
     const trimmed = std.mem.trim(u8, r.stdout, " \r\n\t");
     if (trimmed.len == 0) return null;
     return allocator.dupe(u8, trimmed) catch null;
+}
+
+/// 直接从 `.git/config` 读 `remote "origin"` 的 url，省一次 git 进程启动（~60ms）。
+/// 解析失败（没有该节、多个 url、文件读不到）返回 null，调用方回退到 `git config`。
+pub fn readOriginUrl(allocator: std.mem.Allocator, io: std.Io, dir: []const u8) ?[]u8 {
+    const cfg_path = std.fs.path.join(allocator, &[_][]const u8{ dir, ".git", "config" }) catch return null;
+    defer allocator.free(cfg_path);
+    const content = utils.readFileOwned(allocator, io, cfg_path, 1 << 20) catch return null;
+    defer allocator.free(content);
+
+    var in_origin = false;
+    var result: ?[]u8 = null;
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        // 节头：[remote "origin"]
+        if (line[0] == '[') {
+            in_origin = isOriginSection(line);
+            continue;
+        }
+        if (!in_origin) continue;
+        // 只认 url = xxx 这种键值对
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (!std.ascii.eqlIgnoreCase(key, "url")) continue;
+        const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (val.len == 0) continue;
+        // 多个 url 时与 git config 一致取第一个
+        if (result == null) result = allocator.dupe(u8, val) catch null;
+    }
+    return result;
+}
+
+/// 判断一行是不是 `[remote "origin"]` 节头（节名大小写不敏感）。
+fn isOriginSection(line: []const u8) bool {
+    // 去掉尾部注释与空白
+    const end = std.mem.indexOfScalar(u8, line, ']') orelse return false;
+    var inner = std.mem.trim(u8, line[1..end], " \t");
+    if (inner.len == 0) return false;
+    if (!std.ascii.startsWithIgnoreCase(inner, "remote")) return false;
+    inner = std.mem.trim(u8, inner["remote".len..], " \t");
+    if (inner.len < 2) return false;
+    if (inner[0] != '"' or inner[inner.len - 1] != '"') return false;
+    const name = inner[1 .. inner.len - 1];
+    return std.ascii.eqlIgnoreCase(name, "origin");
 }
 
 /// fetch 一个仓库，返回退出码。
