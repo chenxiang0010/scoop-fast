@@ -122,7 +122,7 @@ pub fn addPath(
     defer allocator.free(sp.rest);
     if (sp.in.len == 0 or force) {
         if (!quiet) {
-            const home = std.process.getEnvVarOwned(allocator, "USERPROFILE") catch allocator.dupe(u8, "") catch return;
+            const home = win32.getProcessEnv(allocator, "USERPROFILE") orelse (allocator.dupe(u8, "") catch return);
             defer allocator.free(home);
             for (paths) |p| {
                 const fp = try friendlyPath(allocator, home, p);

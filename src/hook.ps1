@@ -70,6 +70,17 @@ function scoop {
 
     # export 不在此列：它的输出是纯 JSON 文本（scoopfile），
     # 交给 hook 的 PSObject 还原逻辑会被当成对象数组，破坏 JSON 结构。
+    # 带副作用的命令直接交给 scoop-fast 自己输出（边执行边打印，退出码透传）
+    $sub = if ($rest.Count -gt 0) { [string]$rest[0] } else { '' }
+    $isDirect = $false
+    if ($cmd -eq 'bucket' -and ($sub -eq 'add' -or $sub -eq 'rm')) { $isDirect = $true }
+    if ($cmd -eq 'shim' -and ($sub -eq 'add' -or $sub -eq 'rm' -or $sub -eq 'alter')) { $isDirect = $true }
+    if (@('create', 'checkup', 'cleanup', 'reset', 'install', 'uninstall', 'update', 'download', 'import', 'virustotal') -contains $cmd) { $isDirect = $true }
+    if ($isDirect) {
+        & $fast @args
+        return
+    }
+
     $hooked = @('list', 'status', 'which', 'info', 'depends', 'search', 'prefix', 'cache', 'config', 'bucket', 'alias', 'shim', 'hold', 'unhold', 'home', 'help', 'cat')
     if ($hooked -notcontains $cmd) {
         return Invoke-ScoopFastOrig $args
@@ -86,18 +97,27 @@ function scoop {
         return Invoke-ScoopFastOrig $args
     }
 
-    # 纯文本结果（which）
-    if ($payload.PSObject.Properties['text']) {
-        if ($payload.text) { return [string]$payload.text }
-        return
-    }
+    if ($payload.PSObject.Properties['exitCode']) { $global:LASTEXITCODE = [int]$payload.exitCode }
 
     foreach ($line in $payload.preamble) {
-        if ($line.color -and $line.color -ne 'none') {
+        $noNewline = $false
+        if ($line.PSObject.Properties['noNewline']) { $noNewline = [bool]$line.noNewline }
+        $hasColor = $line.color -and $line.color -ne 'none'
+        if ($hasColor -and $noNewline) {
+            Write-Host $line.text -ForegroundColor $line.color -NoNewline
+        } elseif ($hasColor) {
             Write-Host $line.text -ForegroundColor $line.color
+        } elseif ($noNewline) {
+            Write-Host $line.text -NoNewline
         } else {
             Write-Host $line.text
         }
+    }
+
+    # 纯文本结果（which/cat）
+    if ($payload.PSObject.Properties['text']) {
+        if ($payload.text) { return [string]$payload.text }
+        return
     }
 
     if ($null -eq $payload.items) { return }

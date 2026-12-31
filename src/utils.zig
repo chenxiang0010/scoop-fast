@@ -171,3 +171,9 @@ pub const DebugLogger = struct {
         w.interface.flush() catch {};
     }
 };
+
+/// 递归删除目录（对齐 Remove-Item -Recurse -Force）。目录不存在时什么都不做。
+pub fn removeTree(io: std.Io, path: []const u8) void {
+    if (!pathExists(io, path)) return;
+    std.Io.Dir.deleteTree(.cwd(), io, path) catch {};
+}

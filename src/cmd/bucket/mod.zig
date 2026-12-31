@@ -64,8 +64,10 @@ pub fn run(
         return 0;
     }
     const sub = rest[0];
-    if (!std.ascii.eqlIgnoreCase(sub, "list") and !std.ascii.eqlIgnoreCase(sub, "known")) {
-        // add / rm / 未知子命令交给原生
+    if (!std.ascii.eqlIgnoreCase(sub, "list") and !std.ascii.eqlIgnoreCase(sub, "known") and
+        !std.ascii.eqlIgnoreCase(sub, "add") and !std.ascii.eqlIgnoreCase(sub, "rm"))
+    {
+        // 未知子命令交给原生
         try json.writeFailure(out, "bucket subcommand not implemented");
         return 0;
     }
@@ -77,5 +79,22 @@ pub fn run(
     if (std.ascii.eqlIgnoreCase(sub, "list")) {
         return listCmd(allocator, io, environ, p, out);
     }
-    return knownCmd(allocator, io, p, out);
+    if (std.ascii.eqlIgnoreCase(sub, "known")) {
+        return knownCmd(allocator, io, p, out);
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "add")) {
+        if (rest.len < 2 or rest[1].len == 0) {
+            try @import("../../console.zig").err(out, "<name> missing", .{});
+            try out.writeAll("usage: scoop bucket add <name> [<repo>]\r\n");
+            return 1;
+        }
+        const repo: ?[]const u8 = if (rest.len >= 3) rest[2] else null;
+        return @import("add.zig").run(allocator, io, environ, root, p, rest[1], repo, out);
+    }
+    if (rest.len < 2 or rest[1].len == 0) {
+        try @import("../../console.zig").err(out, "<name> missing", .{});
+        try out.writeAll("usage: scoop bucket rm <name>\r\n");
+        return 1;
+    }
+    return @import("rm.zig").run(allocator, io, root, p, rest[1], out);
 }

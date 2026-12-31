@@ -178,20 +178,41 @@ pub fn run(
         return 0;
     }
     const sub = rest[0];
-    if (!std.ascii.eqlIgnoreCase(sub, "list") and !std.ascii.eqlIgnoreCase(sub, "info")) {
+    const is_direct = std.ascii.eqlIgnoreCase(sub, "add") or std.ascii.eqlIgnoreCase(sub, "rm") or std.ascii.eqlIgnoreCase(sub, "alter");
+    if (!is_direct and !std.ascii.eqlIgnoreCase(sub, "list") and !std.ascii.eqlIgnoreCase(sub, "info")) {
         try json.writeFailure(out, "shim subcommand not implemented");
         return 0;
+    }
+    const debug = utils.DebugLogger.init(io, false);
+    var root = try env.resolveRoot(allocator, io, environ, debug);
+    defer root.deinit();
+    var p = try paths_mod.Paths.init(allocator, root);
+    defer p.deinit();
+    if (is_direct) {
+        const console = @import("../../console.zig");
+        const parsed_res = try @import("parse.zig").parse(allocator, rest[1..]);
+        const parsed = switch (parsed_res) {
+            .ok => |ok| ok,
+            .err => |msg| {
+                try console.err(out, "scoop shim: {s}", .{msg});
+                return 1;
+            },
+        };
+        defer allocator.free(parsed.positions);
+        if (parsed.positions.len == 0) {
+            try console.err(out, "<shim_name> must be specified for subcommand '{s}'", .{sub});
+            try out.writeAll("Usage: scoop shim <subcommand> [<shim_name>...] [options] [other_args]\r\n");
+            return 1;
+        }
+        if (std.ascii.eqlIgnoreCase(sub, "add")) return @import("add.zig").run(allocator, io, environ, root, p, parsed.global, parsed.positions, out);
+        if (std.ascii.eqlIgnoreCase(sub, "rm")) return @import("rm.zig").run(allocator, io, p, parsed.global, parsed.positions, out);
+        return @import("alter.zig").run(allocator, io, environ, p, parsed.global, parsed.positions, out);
     }
     const parsed = (try parseArgs(allocator, rest[1..])) orelse {
         try json.writeFailure(out, "invalid option");
         return 0;
     };
     defer allocator.free(parsed.positions);
-    const debug = utils.DebugLogger.init(io, false);
-    var root = try env.resolveRoot(allocator, io, environ, debug);
-    defer root.deinit();
-    var p = try paths_mod.Paths.init(allocator, root);
-    defer p.deinit();
     if (std.ascii.eqlIgnoreCase(sub, "list")) return listCmd(allocator, io, environ, p, parsed.global, parsed.positions, out);
     return infoCmd(allocator, io, environ, p, parsed.global, parsed.positions, out);
 }

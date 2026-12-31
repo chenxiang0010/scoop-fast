@@ -83,11 +83,11 @@ pub fn appNameFromShim(allocator: std.mem.Allocator, io: std.Io, p: paths_mod.Pa
 }
 
 /// 从普通文件路径推导 app 名（对齐 get_app_name）。
-fn appNameFromPath(allocator: std.mem.Allocator, p: paths_mod.Paths, path: []const u8) []u8 {
-    if (utils.pathExists(null, p.apps)) {
+fn appNameFromPath(allocator: std.mem.Allocator, io: std.Io, p: paths_mod.Paths, path: []const u8) []u8 {
+    if (utils.pathExists(io, p.apps)) {
         if (appNameFromText(allocator, path, p.apps)) |n| return n;
     }
-    if (utils.pathExists(null, p.apps_global)) {
+    if (utils.pathExists(io, p.apps_global)) {
         if (appNameFromText(allocator, path, p.apps_global)) |n| return n;
     }
     return allocator.dupe(u8, "") catch &[_]u8{};
@@ -152,28 +152,18 @@ fn warnOnOverwrite(allocator: std.mem.Allocator, io: std.Io, p: paths_mod.Paths,
     if (!utils.pathExists(io, shim_rel)) return;
     const shim_app = appNameFromShim(allocator, io, p, shim_rel);
     defer allocator.free(shim_app);
-    if (std.mem.eql(u8, shim_app, "")) {
-        // 与 path_app 比较
-    } else {
-        const path_app = appNameFromPath(allocator, p, path);
-        defer allocator.free(path_app);
-        if (std.ascii.eqlIgnoreCase(shim_app, path_app)) return;
-    }
-    const alt_path = if (shim_app.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}.{s}", .{ shim_rel, shim_app })
-    else
-        try allocator.dupe(u8, shim_rel);
-    defer allocator.free(alt_path);
-    const path_app2 = appNameFromPath(allocator, p, path);
-    defer allocator.free(path_app2);
-    if (std.ascii.eqlIgnoreCase(shim_app, path_app2)) return;
-    const real_alt = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ shim_rel, path_app2 });
+    const path_app = appNameFromPath(allocator, io, p, path);
+    defer allocator.free(path_app);
+    if (std.ascii.eqlIgnoreCase(shim_app, path_app)) return;
+    const real_alt = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ shim_rel, path_app });
     defer allocator.free(real_alt);
     if (utils.pathExists(io, real_alt)) std.Io.Dir.deleteFileAbsolute(io, real_alt) catch {};
-    // Rename-Item -Path $shim -NewName "$shim.$shim_app"（新名字含完整路径）
-    std.Io.Dir.renameAbsolute(shim_rel, alt_path, io) catch {};
-    const shimname_in = utils.concatOwned(allocator, fname(shim_rel), "") catch return;
-    defer allocator.free(shimname_in);
+    if (shim_app.len > 0) {
+        const alt_path = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ shim_rel, shim_app });
+        defer allocator.free(alt_path);
+        std.Io.Dir.renameAbsolute(shim_rel, alt_path, io) catch {};
+    }
+    const shimname_in = fname(shim_rel);
     const shimname = if (endsWithIgnoreCase(shimname_in, ".shim"))
         try std.fmt.allocPrint(allocator, "{s}exe", .{shimname_in[0 .. shimname_in.len - 5]})
     else
@@ -253,9 +243,9 @@ pub fn shim(
     const resolved = try allocator.dupe(u8, resolved_owned);
     defer allocator.free(resolved);
     const arg_s = arg orelse "";
-    const arg_part = if (arg_s.len > 0) try std.fmt.allocPrint(allocator, " {s}", .{arg_s}) else try allocator.dupe(u8, "");
+    const arg_part = try allocator.dupe(u8, arg_s);
     defer allocator.free(arg_part);
-    const ext_lower = try toLowerDup(allocator, std.fs.path.extension(resolved));
+    const ext_lower = try toLowerDup(allocator, std.fs.path.extension(path));
     defer allocator.free(ext_lower);
     const is_exe = std.mem.eql(u8, ext_lower, ".exe") or std.mem.eql(u8, ext_lower, ".com");
     const is_cmd = std.mem.eql(u8, ext_lower, ".bat") or std.mem.eql(u8, ext_lower, ".cmd");
@@ -286,26 +276,28 @@ pub fn shim(
                 defer allocator.free(sysnative);
                 const syswow = try std.fmt.allocPrint(allocator, "{s}\\SysWOW64", .{sr});
                 defer allocator.free(syswow);
-                if (utils.indexOfIgnoreCase(rewrote, sysdir)) |idx| {
-                    if (idx == 0 and rewrote.len > sysdir.len and rewrote[sysdir.len] == '\\') {
-                        const replaced = try std.mem.concat(allocator, u8, &[_][]const u8{ sysnative, rewrote[sysdir.len..] });
-                        allocator.free(rewrote);
-                        rewrote = replaced;
-                    }
-                } else if (utils.indexOfIgnoreCase(rewrote, syswow)) |idx| {
-                    if (idx == 0 and rewrote.len > syswow.len and rewrote[syswow.len] == '\\') {
-                        const replaced = try std.mem.concat(allocator, u8, &[_][]const u8{ sysdir, rewrote[syswow.len..] });
-                        allocator.free(rewrote);
-                        rewrote = replaced;
-                    }
+                // 对齐 -like "$sysdir\\*"：只在本路径位于 System32 / SysWOW64 下时改写
+                const sysdir_prefix = try std.fmt.allocPrint(allocator, "{s}\\", .{sysdir});
+                defer allocator.free(sysdir_prefix);
+                const syswow_prefix = try std.fmt.allocPrint(allocator, "{s}\\", .{syswow});
+                defer allocator.free(syswow_prefix);
+                if (std.ascii.startsWithIgnoreCase(rewrote, sysdir_prefix)) {
+                    const replaced = try std.mem.concat(allocator, u8, &[_][]const u8{ sysnative, rewrote[sysdir_prefix.len - 1 ..] });
+                    allocator.free(rewrote);
+                    rewrote = replaced;
+                } else if (std.ascii.startsWithIgnoreCase(rewrote, syswow_prefix)) {
+                    const replaced = try std.mem.concat(allocator, u8, &[_][]const u8{ sysdir, rewrote[syswow_prefix.len - 1 ..] });
+                    allocator.free(rewrote);
+                    rewrote = replaced;
                 }
             }
         }
-        var content = std.array_list.Managed(u8).init(allocator);
-        defer content.deinit();
-        try content.writer().print("path = \"{s}\"\r\n", .{rewrote});
-        if (arg_s.len > 0) try content.writer().print("args = {s}", .{arg_s});
-        try writeFile(io, shim_shim, content.items);
+        const content = if (arg_s.len > 0)
+            try std.fmt.allocPrint(allocator, "path = \"{s}\"\r\nargs = {s}", .{ rewrote, arg_s })
+        else
+            try std.fmt.allocPrint(allocator, "path = \"{s}\"\r\n", .{rewrote});
+        defer allocator.free(content);
+        try writeFile(io, shim_shim, content);
         if (peSubsystem(io, resolved) == 2) {
             try out.print("Making {s}.exe a GUI binary.\r\n", .{shim_base});
             _ = setPeSubsystem(io, shim_exe, 2);
@@ -317,11 +309,11 @@ pub fn shim(
         const shim_cmd = try std.fmt.allocPrint(allocator, "{s}.cmd", .{shim_base});
         defer allocator.free(shim_cmd);
         try warnOnOverwrite(allocator, io, p, shim_cmd, path, out);
-        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@\"{s}\"{s} %*\r\n", .{ resolved, resolved, arg_part });
+        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@\"{s}\" {s} %*\r\n", .{ resolved, resolved, arg_part });
         defer allocator.free(cmd_content);
         try writeFile(io, shim_cmd, cmd_content);
         try warnOnOverwrite(allocator, io, p, shim_base, path, out);
-        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nMSYS2_ARG_CONV_EXCL=/C cmd.exe /C \"{s}\"{s} \"$@\"", .{ resolved, resolved, arg_part });
+        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nMSYS2_ARG_CONV_EXCL=/C cmd.exe /C \"{s}\" {s} \"$@\"", .{ resolved, resolved, arg_part });
         defer allocator.free(sh_content);
         try writeFile(io, shim_base, sh_content);
         return;
@@ -336,20 +328,20 @@ pub fn shim(
         const node_abs = (rel_owned == null);
         var ps1_content: []u8 = undefined;
         if (node_abs) {
-            ps1_content = try std.fmt.allocPrint(allocator, "# {s}\r\n$path = \"{s}\"\r\nif ($MyInvocation.ExpectingInput) {{ $input | & $path{s} @args }} else {{ & $path{s} @args }}\r\nexit $LASTEXITCODE\r\n", .{ resolved, path, arg_part, arg_part });
+            ps1_content = try std.fmt.allocPrint(allocator, "# {s}\r\n$path = \"{s}\"\r\nif ($MyInvocation.ExpectingInput) {{ $input | & $path {s} @args }} else {{ & $path {s} @args }}\r\nexit $LASTEXITCODE\r\n", .{ resolved, path, arg_part, arg_part });
         } else {
-            ps1_content = try std.fmt.allocPrint(allocator, "# {s}\r\n$path = Join-Path $PSScriptRoot \"{s}\"\r\nif ($MyInvocation.ExpectingInput) {{ $input | & $path{s} @args }} else {{ & $path{s} @args }}\r\nexit $LASTEXITCODE\r\n", .{ resolved, rel_owned.?, arg_part, arg_part });
+            ps1_content = try std.fmt.allocPrint(allocator, "# {s}\r\n$path = Join-Path $PSScriptRoot \"{s}\"\r\nif ($MyInvocation.ExpectingInput) {{ $input | & $path {s} @args }} else {{ & $path {s} @args }}\r\nexit $LASTEXITCODE\r\n", .{ resolved, rel_owned.?, arg_part, arg_part });
         }
         defer allocator.free(ps1_content);
         try writeFile(io, shim_ps1, ps1_content);
         const shim_cmd2 = try std.fmt.allocPrint(allocator, "{s}.cmd", .{shim_base});
         defer allocator.free(shim_cmd2);
         try warnOnOverwrite(allocator, io, p, shim_cmd2, path, out);
-        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@echo off\r\nwhere /q pwsh.exe\r\nif %errorlevel% equ 0 (\r\n    pwsh -noprofile -ex unrestricted -file \"{s}\"{s} %*\r\n) else (\r\n    powershell -noprofile -ex unrestricted -file \"{s}\"{s} %*\r\n)\r\n", .{ resolved, resolved, arg_part, resolved, arg_part });
+        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@echo off\r\nwhere /q pwsh.exe\r\nif %errorlevel% equ 0 (\r\n    pwsh -noprofile -ex unrestricted -file \"{s}\" {s} %*\r\n) else (\r\n    powershell -noprofile -ex unrestricted -file \"{s}\" {s} %*\r\n)\r\n", .{ resolved, resolved, arg_part, resolved, arg_part });
         defer allocator.free(cmd_content);
         try writeFile(io, shim_cmd2, cmd_content);
         try warnOnOverwrite(allocator, io, p, shim_base, path, out);
-        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif command -v pwsh.exe > /dev/null 2>&1; then\n    pwsh.exe -noprofile -ex unrestricted -file \"{s}\"{s} \"$@\"\nelse\n    powershell.exe -noprofile -ex unrestricted -file \"{s}\"{s} \"$@\"\nfi", .{ resolved, resolved, arg_part, resolved, arg_part });
+        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif command -v pwsh.exe > /dev/null 2>&1; then\n    pwsh.exe -noprofile -ex unrestricted -file \"{s}\" {s} \"$@\"\nelse\n    powershell.exe -noprofile -ex unrestricted -file \"{s}\" {s} \"$@\"\nfi", .{ resolved, resolved, arg_part, resolved, arg_part });
         defer allocator.free(sh_content);
         try writeFile(io, shim_base, sh_content);
         return;
@@ -360,11 +352,11 @@ pub fn shim(
         defer allocator.free(shim_cmd);
         try warnOnOverwrite(allocator, io, p, shim_cmd, path, out);
         const parent = std.fs.path.dirname(resolved) orelse "";
-        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@pushd {s}\r\n@java -jar \"{s}\"{s} %*\r\n@popd\r\n", .{ resolved, parent, resolved, arg_part });
+        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@pushd {s}\r\n@java -jar \"{s}\" {s} %*\r\n@popd\r\n", .{ resolved, parent, resolved, arg_part });
         defer allocator.free(cmd_content);
         try writeFile(io, shim_cmd, cmd_content);
         try warnOnOverwrite(allocator, io, p, shim_base, path, out);
-        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif [ $WSL_INTEROP ]\nthen\n  cd $(wslpath -u '{s}')\nelse\n  cd $(cygpath -u '{s}')\nfi\njava.exe -jar \"{s}\"{s} \"$@\"", .{ resolved, parent, parent, resolved, arg_part });
+        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif [ $WSL_INTEROP ]\nthen\n  cd $(wslpath -u '{s}')\nelse\n  cd $(cygpath -u '{s}')\nfi\njava.exe -jar \"{s}\" {s} \"$@\"", .{ resolved, parent, parent, resolved, arg_part });
         defer allocator.free(sh_content);
         try writeFile(io, shim_base, sh_content);
         return;
@@ -374,11 +366,11 @@ pub fn shim(
         const shim_cmd = try std.fmt.allocPrint(allocator, "{s}.cmd", .{shim_base});
         defer allocator.free(shim_cmd);
         try warnOnOverwrite(allocator, io, p, shim_cmd, path, out);
-        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@python \"{s}\"{s} %*\r\n", .{ resolved, resolved, arg_part });
+        const cmd_content = try std.fmt.allocPrint(allocator, "@rem {s}\r\n@python \"{s}\" {s} %*\r\n", .{ resolved, resolved, arg_part });
         defer allocator.free(cmd_content);
         try writeFile(io, shim_cmd, cmd_content);
         try warnOnOverwrite(allocator, io, p, shim_base, path, out);
-        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\npython.exe \"{s}\"{s} \"$@\"", .{ resolved, resolved, arg_part });
+        const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\npython.exe \"{s}\" {s} \"$@\"", .{ resolved, resolved, arg_part });
         defer allocator.free(sh_content);
         try writeFile(io, shim_base, sh_content);
         return;
@@ -396,7 +388,74 @@ pub fn shim(
     defer allocator.free(cmd_content);
     try writeFile(io, shim_cmd, cmd_content);
     try warnOnOverwrite(allocator, io, p, shim_base, path, out);
-    const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif [ $WSL_INTEROP ]\nthen\n  \"$(wslpath -u '{s}')\"{s} \"$@\"\nelse\n  \"$(cygpath -u '{s}')\"{s} \"$@\"\nfi", .{ resolved, resolved, arg_part, resolved, arg_part });
+    const sh_content = try std.fmt.allocPrint(allocator, "#!/bin/sh\n# {s}\nif [ $WSL_INTEROP ]\nthen\n  \"$(wslpath -u '{s}')\" {s} \"$@\"\nelse\n  \"$(cygpath -u '{s}')\" {s} \"$@\"\nfi", .{ resolved, resolved, arg_part, resolved, arg_part });
     defer allocator.free(sh_content);
     try writeFile(io, shim_base, sh_content);
+}
+
+/// 删除一个 shim（对齐 install.ps1 的 rm_shim）。app 非空时只删该 app 的备用 shim。
+pub fn rmShim(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    shimdir: []const u8,
+    name: []const u8,
+    app: ?[]const u8,
+    out: *std.Io.Writer,
+) !void {
+    const exts = [_][]const u8{ "", ".shim", ".cmd", ".ps1" };
+    for (exts) |ext| {
+        const shim_path = try std.fmt.allocPrint(allocator, "{s}\\{s}{s}", .{ shimdir, name, ext });
+        defer allocator.free(shim_path);
+        if (app) |app_name| {
+            const alt_path = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ shim_path, app_name });
+            defer allocator.free(alt_path);
+            if (utils.pathExists(io, alt_path)) {
+                try out.print("Removing shim '{s}{s}.{s}'.\r\n", .{ name, ext, app_name });
+                std.Io.Dir.deleteFileAbsolute(io, alt_path) catch {};
+                continue;
+            }
+        }
+        if (!utils.pathExists(io, shim_path)) continue;
+        try out.print("Removing shim '{s}{s}'.\r\n", .{ name, ext });
+        std.Io.Dir.deleteFileAbsolute(io, shim_path) catch {};
+        // 找出同名前缀的备用 shim（排除 .shim/.cmd/.ps1）
+        const base_leaf = try std.fmt.allocPrint(allocator, "{s}{s}.", .{ name, ext });
+        defer allocator.free(base_leaf);
+        var best_name: ?[]u8 = null;
+        var best_time: i96 = std.math.minInt(i96);
+        defer if (best_name) |b| allocator.free(b);
+        if (std.Io.Dir.openDirAbsolute(io, shimdir, .{ .iterate = true })) |dir_const| {
+            var dir = dir_const;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind != .file) continue;
+                if (entry.name.len <= base_leaf.len) continue;
+                if (!std.ascii.startsWithIgnoreCase(entry.name, base_leaf)) continue;
+                if (endsWithIgnoreCase(entry.name, ".shim") or endsWithIgnoreCase(entry.name, ".cmd") or endsWithIgnoreCase(entry.name, ".ps1")) continue;
+                const full = try std.fs.path.join(allocator, &[_][]const u8{ shimdir, entry.name });
+                defer allocator.free(full);
+                const st = std.Io.Dir.statFile(.cwd(), io, full, .{}) catch continue;
+                if (st.mtime.nanoseconds > best_time) {
+                    best_time = st.mtime.nanoseconds;
+                    if (best_name) |b| allocator.free(b);
+                    best_name = try allocator.dupe(u8, entry.name);
+                }
+            }
+        } else |_| {}
+        if (best_name) |bn| {
+            // 去掉最后一个扩展名后重命名回原名
+            const new_leaf = if (std.mem.lastIndexOfScalar(u8, bn, '.')) |dot| bn[0..dot] else bn;
+            const old_full = try std.fs.path.join(allocator, &[_][]const u8{ shimdir, bn });
+            defer allocator.free(old_full);
+            const new_full = try std.fs.path.join(allocator, &[_][]const u8{ shimdir, new_leaf });
+            defer allocator.free(new_full);
+            std.Io.Dir.renameAbsolute(old_full, new_full, io) catch {};
+        } else if (std.mem.eql(u8, ext, ".shim")) {
+            const exe_path = try std.fmt.allocPrint(allocator, "{s}\\{s}.exe", .{ shimdir, name });
+            defer allocator.free(exe_path);
+            try out.print("Removing shim '{s}.exe'.\r\n", .{name});
+            std.Io.Dir.deleteFileAbsolute(io, exe_path) catch {};
+        }
+    }
 }

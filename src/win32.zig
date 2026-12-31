@@ -238,11 +238,7 @@ pub fn regGetEnv(allocator: std.mem.Allocator, name: []const u8, global: bool) ?
     // 去掉结尾 NUL
     while (len > 0 and u16_slice[len - 1] == 0) len -= 1;
     var out = std.array_list.Managed(u8).init(allocator);
-    var buf4: [4]u8 = undefined;
-    for (u16_slice[0..len]) |cu| {
-        const n = std.unicode.utf16LeToUtf8(&buf4, cu) catch continue;
-        out.appendSlice(buf4[0..n]) catch return null;
-    }
+    std.unicode.utf16LeToUtf8ArrayList(&out, u16_slice[0..len]) catch return null;
     return out.toOwnedSlice() catch null;
 }
 
@@ -312,11 +308,8 @@ pub fn getProcessEnv(allocator: std.mem.Allocator, name: []const u8) ?[]u8 {
     const n = GetEnvironmentVariableW(wname.ptr, buf.ptr, @intCast(buf.len));
     if (n == 0) return null;
     var out = std.array_list.Managed(u8).init(allocator);
-    var tmp: [4]u8 = undefined;
     var i: usize = 0;
-    while (i < n and i < buf.len) : (i += 1) {
-        const k = std.unicode.utf16LeToUtf8(&tmp, buf[i]) catch continue;
-        out.appendSlice(tmp[0..k]) catch return null;
-    }
+    while (i < n and i < buf.len and buf[i] != 0) : (i += 1) {}
+    std.unicode.utf16LeToUtf8ArrayList(&out, buf[0..i]) catch return null;
     return out.toOwnedSlice() catch null;
 }
