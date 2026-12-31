@@ -15,7 +15,7 @@ const json = @import("../out/json.zig");
 const extensions = [_][]const u8{ ".ps1", ".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc", ".py", ".pyw", ".cpl" };
 
 /// 在 PATH 里定位命令，返回完整路径。找不到返回 null。
-fn resolveCommand(
+pub fn resolveCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
     environ: *const utils.Environ,

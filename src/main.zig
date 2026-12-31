@@ -80,6 +80,30 @@ fn dispatch(
     if (std.mem.eql(u8, cmd, "depends")) {
         return @import("cmd/depends/mod.zig").run(allocator, io, environ, opt.rest, out);
     }
+    if (std.mem.eql(u8, cmd, "prefix")) {
+        return @import("cmd/prefix.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "cache")) {
+        return @import("cmd/cache.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "config")) {
+        return @import("cmd/config.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "bucket")) {
+        return @import("cmd/bucket/mod.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "alias")) {
+        return @import("cmd/alias.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "shim")) {
+        return @import("cmd/shim/mod.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "hold")) {
+        return @import("cmd/hold.zig").runHold(allocator, io, environ, opt.rest, out, true);
+    }
+    if (std.mem.eql(u8, cmd, "unhold")) {
+        return @import("cmd/hold.zig").runHold(allocator, io, environ, opt.rest, out, false);
+    }
     try json.writeFailure(out, "not implemented");
     return 0;
 }
@@ -100,6 +124,13 @@ fn printUsage(out: *std.Io.Writer) !void {
         \\  export [-c]         Export installed apps as JSON
         \\  depends <app>       List dependencies in install order
         \\  search <query>      Search local buckets (regex, matches names and bins)
+        \\  prefix <app>        Print the path to an installed app
+        \\  cache [show|rm]     Show or clear the download cache
+        \\  config              Get or set configuration values
+        \\  bucket list|known   List buckets or known bucket names
+        \\  alias list|add|rm   Manage scoop aliases
+        \\  shim list|info      Inspect Scoop shims
+        \\  hold / unhold       Hold or unhold installed apps
         \\
         \\Options:
         \\  --json              Always print JSON envelope
