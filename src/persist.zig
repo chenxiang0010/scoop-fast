@@ -103,3 +103,22 @@ pub fn unlinkPersistData(io: std.Io, m: manifest.Manifest, dir: []const u8) void
         }
     }
 }
+
+/// persist_permission：全局安装且是管理员时给 persist 目录授权 BuiltinUsers 写权限。
+pub fn persistPermission(allocator: std.mem.Allocator, io: std.Io, root: @import("env.zig").Root, m: manifest.Manifest, global: bool) void {
+    if (!global or !win32.isAdmin()) return;
+    if (m.field("persist") == null) return;
+    const path = root.join(allocator, true, &[_][]const u8{"persist"}) catch return;
+    defer allocator.free(path);
+    if (!utils.pathExists(io, path)) return;
+    // 用 icacls 授权内置 Users 组（S-1-5-32-545）继承写权限
+    const res = std.process.run(allocator, io, .{
+        .argv = &[_][]const u8{ "icacls.exe", path, "/grant", "*S-1-5-32-545:(OI)(CI)W" },
+        .cwd = .{ .path = "." },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .create_no_window = true,
+    }) catch return;
+    allocator.free(res.stdout);
+    allocator.free(res.stderr);
+}

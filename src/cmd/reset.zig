@@ -67,6 +67,11 @@ fn resetApp(
         return;
     }
     try out.print("Resetting {s} ({s}).\r\n", .{ app, version });
+    {
+        const app_dir = try p.appDir(allocator, app, g);
+        defer allocator.free(app_dir);
+        if (try engine.testRunningProcess(allocator, io, root, app_dir, app, out)) return;
+    }
     const persist_dir = try p.persistDir(allocator, app);
     defer allocator.free(persist_dir);
     var info = try install_info.load(allocator, io, original_dir);
@@ -83,6 +88,7 @@ fn resetApp(
     try env_ops.envSet(allocator, environ, m, g, arch, out);
     persist.unlinkPersistData(io, m, original_dir);
     try persist.persistData(allocator, io, m, original_dir, persist_dir, out);
+    persist.persistPermission(allocator, io, root, m, g);
 }
 
 /// 主入口。

@@ -10,10 +10,12 @@ const engine = @import("../install_engine.zig");
 const shortcuts = @import("../shortcuts.zig");
 const env_ops = @import("../env_ops.zig");
 const persist = @import("../persist.zig");
+const psmodules = @import("../psmodules.zig");
 const fsops = @import("../fsops.zig");
 const install_info = @import("../install_info.zig");
 const win32 = @import("../win32.zig");
 const install_cmd = @import("install.zig");
+const envvars = @import("../envvars.zig");
 
 /// 删除目录下所有文件/子目录（递归），保留目录本身不存在。
 fn removeTree(io: std.Io, path: []const u8) void {
@@ -30,6 +32,148 @@ fn listVersions(allocator: std.mem.Allocator, io: std.Io, app_dir: []const u8, o
         if (std.ascii.eqlIgnoreCase(entry.name, "current")) continue;
         try out.append(try allocator.dupe(u8, entry.name));
     }
+}
+
+/// 删除目录里除指定名字外的全部子项。
+fn removeChildrenExcept(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8, keep: []const u8) !void {
+    if (!utils.pathExists(io, dir_path)) return;
+    var d = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    var names = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit();
+    }
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.ascii.eqlIgnoreCase(entry.name, keep)) continue;
+        try names.append(try allocator.dupe(u8, entry.name));
+    }
+    for (names.items) |n| {
+        const full = try std.fs.path.join(allocator, &[_][]const u8{ dir_path, n });
+        defer allocator.free(full);
+        fsops.removePath(io, full);
+    }
+}
+
+/// 列出已安装 app 名。
+fn installedApps(allocator: std.mem.Allocator, io: std.Io, p: paths_mod.Paths, global: bool) !std.array_list.Managed([]u8) {
+    var out = std.array_list.Managed([]u8).init(allocator);
+    const dir_path = p.appsDir(global);
+    if (!utils.pathExists(io, dir_path)) return out;
+    var d = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return out;
+    defer d.close(io);
+    var it = d.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const cur = try std.fs.path.join(allocator, &[_][]const u8{ dir_path, entry.name, "current" });
+        defer allocator.free(cur);
+        if (utils.pathExists(io, cur)) try out.append(try allocator.dupe(u8, entry.name));
+    }
+    return out;
+}
+
+/// 卸载 scoop 自身和所有应用，对齐 bin/uninstall.ps1。
+fn uninstallScoop(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ: *const utils.Environ,
+    root: env.Root,
+    p: paths_mod.Paths,
+    global_flag: bool,
+    purge: bool,
+    out: *std.Io.Writer,
+) !u8 {
+    if (purge) {
+        try console.warn(out, "This will uninstall Scoop, all the programs that have been installed with Scoop and all persisted data!", .{});
+    } else {
+        try console.warn(out, "This will uninstall Scoop and all the programs that have been installed with Scoop!", .{});
+    }
+    try out.writeAll("Are you sure? (yN): ");
+    try out.flush();
+    const stdin_data = try win32.readStdinAll(allocator);
+    defer allocator.free(stdin_data);
+    var answer: []const u8 = "";
+    if (stdin_data.len > 0) {
+        const end = std.mem.indexOfAny(u8, stdin_data, "\r\n") orelse stdin_data.len;
+        answer = std.mem.trim(u8, stdin_data[0..end], " \t");
+    }
+    if (!(answer.len > 0 and (answer[0] == 'y' or answer[0] == 'Y'))) return 0;
+
+    var errors = false;
+    var globals_to_do = std.array_list.Managed(struct { app: []u8, global: bool }).init(allocator);
+    defer {
+        for (globals_to_do.items) |x| allocator.free(x.app);
+        globals_to_do.deinit();
+    }
+    if (global_flag) {
+        var gl = try installedApps(allocator, io, p, true);
+        defer gl.deinit();
+        for (gl.items) |a| try globals_to_do.append(.{ .app = try allocator.dupe(u8, a), .global = true });
+    }
+    var local = try installedApps(allocator, io, p, false);
+    defer local.deinit();
+    for (local.items) |a| try globals_to_do.append(.{ .app = try allocator.dupe(u8, a), .global = false });
+
+    for (globals_to_do.items) |item| {
+        const app = item.app;
+        const global = item.global;
+        const version_opt = install_cmd.currentVersion(allocator, io, p, app, global);
+        if (version_opt == null) continue;
+        const version = version_opt.?;
+        defer allocator.free(version);
+        const dir = try p.versionDir(allocator, app, version, global);
+        defer allocator.free(dir);
+        var manifest_opt = try install_info.loadInstalledManifest(allocator, io, dir);
+        defer if (manifest_opt) |*m| m.deinit();
+        var info = try install_info.load(allocator, io, dir);
+        defer info.deinit(allocator);
+        const arch = info.architecture orelse "64bit";
+        const persist_dir = try p.persistDir(allocator, app);
+        defer allocator.free(persist_dir);
+        try out.print("Uninstalling '{s}'\r\n", .{app});
+        if (manifest_opt) |m| {
+            engine.invokeInstaller(allocator, io, m, "uninstaller", dir, arch, app, global, out) catch {};
+            engine.rmShims(allocator, io, p, app, m, global, arch, out) catch {};
+        }
+        const refdir = try fsops.unlinkCurrent(allocator, io, environ, root, dir, out);
+        defer allocator.free(refdir);
+        if (manifest_opt) |m| {
+            try env_ops.envRmPath(allocator, io, environ, root, m, refdir, global, arch, out);
+            try env_ops.envRm(allocator, io, m, global, arch, out);
+        }
+        const app_dir = try p.appDir(allocator, app, global);
+        defer allocator.free(app_dir);
+        if (utils.pathExists(io, app_dir)) {
+            fsops.removePath(io, app_dir);
+            if (utils.pathExists(io, app_dir)) {
+                errors = true;
+                const fp = try fsops.friendlyPath(allocator, environ, app_dir);
+                defer allocator.free(fp);
+                try console.warn(out, "Couldn't remove {s}", .{fp});
+            }
+        }
+    }
+    if (errors) {
+        try console.abort(out, "Not all apps could be deleted. Try again or restart.", .{});
+        return 1;
+    }
+    if (purge) {
+        fsops.removePath(io, root.home);
+        if (global_flag) fsops.removePath(io, root.global);
+    } else {
+        removeChildrenExcept(allocator, io, root.home, "persist") catch {};
+        if (global_flag) removeChildrenExcept(allocator, io, root.global, "persist") catch {};
+    }
+    const shimdir = if (global_flag) p.shims_global else p.shims;
+    try envvars.removePath(allocator, out, &[_][]const u8{shimdir}, "PATH", global_flag, false);
+    if (env.configGetBool(allocator, root, "use_isolated_path")) {
+        const var_ref = try std.fmt.allocPrint(allocator, "%{s}%", .{try env_ops.scoopPathEnvVar(allocator, root)});
+        defer allocator.free(var_ref);
+        try envvars.removePath(allocator, out, &[_][]const u8{var_ref}, "PATH", global_flag, false);
+    }
+    try console.success(out, "Scoop has been uninstalled.", .{});
+    return 0;
 }
 
 /// 主入口。
@@ -65,8 +209,7 @@ pub fn run(
 
     for (g.rem) |app_in| {
         if (std.mem.eql(u8, app_in, "scoop")) {
-            try console.err(out, "Uninstalling scoop itself is not supported in scoop-fast yet.", .{});
-            continue;
+            return try uninstallScoop(allocator, io, environ, root, p, global_opt, purge, out);
         }
         const parsed = buckets.parseApp(app_in);
         const app = parsed.app;
@@ -100,6 +243,7 @@ pub fn run(
 
         if (manifest_opt) |m| {
             engine.runHookScript(allocator, io, m, "pre_uninstall", arch, dir, dir, persist_dir, app, global, out) catch {};
+            if (try engine.testRunningProcess(allocator, io, root, app_dir, app, out)) continue;
             engine.invokeInstaller(allocator, io, m, "uninstaller", dir, arch, app, global, out) catch {};
             engine.rmShims(allocator, io, p, app, m, global, arch, out) catch {};
             shortcuts.rmStartMenuShortcuts(allocator, io, environ, m, global, arch, out) catch {};
@@ -109,6 +253,7 @@ pub fn run(
         defer allocator.free(refdir);
 
         if (manifest_opt) |m| {
+            try psmodules.uninstallPsmodule(allocator, io, environ, root, m, global, out);
             try env_ops.envRmPath(allocator, io, environ, root, m, refdir, global, arch, out);
             try env_ops.envRm(allocator, io, m, global, arch, out);
             persist.unlinkPersistData(io, m, dir);

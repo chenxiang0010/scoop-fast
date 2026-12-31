@@ -250,3 +250,20 @@ pub fn checkHash(
     try console.writeLine(out, .darkgreen, console.useColor(), "OK.");
     return true;
 }
+
+/// 判断 aria2 助手是否可用且已启用（对齐 Test-Aria2Enabled）。
+pub fn testAria2Enabled(allocator: std.mem.Allocator, io: std.Io, root: env.Root, p: paths_mod.Paths) bool {
+    const exe = std.fs.path.join(allocator, &[_][]const u8{ p.apps, "aria2", "current", "aria2c.exe" }) catch return false;
+    defer allocator.free(exe);
+    if (!utils.pathExists(io, exe)) return false;
+    return env.configGetBoolDefault(allocator, root, "aria2-enabled", true);
+}
+
+/// 下载/更新前打印 aria2 使用提示（三行 WARN）。
+pub fn aria2Warnings(allocator: std.mem.Allocator, io: std.Io, root: env.Root, p: paths_mod.Paths, out: *std.Io.Writer) !void {
+    if (!testAria2Enabled(allocator, io, root, p)) return;
+    if (!env.configGetBoolDefault(allocator, root, "aria2-warning-enabled", true)) return;
+    try console.warn(out, "Scoop uses 'aria2c' for multi-connection downloads.", .{});
+    try console.warn(out, "Should it cause issues, run 'scoop config aria2-enabled false' to disable it.", .{});
+    try console.warn(out, "To disable this warning, run 'scoop config aria2-warning-enabled false'.", .{});
+}

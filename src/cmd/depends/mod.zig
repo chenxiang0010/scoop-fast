@@ -57,6 +57,11 @@ pub fn run(
     // 架构：命令行 > 配置 > 系统默认
     const arch = if (arch_opt) |a| a else arch_mod.defaultArchitecture(allocator, root, environ).name();
 
+    var warnings = std.array_list.Managed([]u8).init(allocator);
+    defer {
+        for (warnings.items) |w| allocator.free(w);
+        warnings.deinit();
+    }
     var resolver = Resolver{
         .allocator = allocator,
         .io = io,
@@ -67,6 +72,7 @@ pub fn run(
         .unresolved = std.array_list.Managed([]const u8).init(allocator),
         .owned = std.array_list.Managed([]u8).init(allocator),
         .debug = debug,
+        .warnings = &warnings,
     };
     defer resolver.deinit();
 
@@ -101,6 +107,9 @@ pub fn run(
     }
     try w.writeAll("]");
 
-    try json.writeSuccess(out, null, &[_]json.PreambleLine{}, items.written());
+    var preamble = std.array_list.Managed(json.PreambleLine).init(allocator);
+    defer preamble.deinit();
+    for (warnings.items) |wmsg| try preamble.append(.{ .text = wmsg, .color = .darkyellow });
+    try json.writeSuccess(out, null, preamble.items, items.written());
     return 0;
 }

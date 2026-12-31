@@ -39,4 +39,25 @@ comptime {
     _ = @import("out/pretty_json.zig");
     _ = @import("envvars.zig");
     _ = @import("shims.zig");
+    _ = @import("getopt.zig");
+    _ = @import("manifest_ext.zig");
+    _ = @import("download.zig");
+    _ = @import("fsops.zig");
+    _ = @import("shortcuts.zig");
+    _ = @import("env_ops.zig");
+    _ = @import("persist.zig");
+    _ = @import("archives.zig");
+    _ = @import("install_engine.zig");
+    _ = @import("psmodules.zig");
+    _ = @import("user_manifest.zig");
+    _ = @import("cmd/download.zig");
+    _ = @import("cmd/install.zig");
+    _ = @import("cmd/uninstall.zig");
+    _ = @import("cmd/update.zig");
+    _ = @import("cmd/cleanup.zig");
+    _ = @import("cmd/reset.zig");
+    _ = @import("cmd/checkup.zig");
+    _ = @import("cmd/create.zig");
+    _ = @import("cmd/import.zig");
+    _ = @import("cmd/virustotal.zig");
 }

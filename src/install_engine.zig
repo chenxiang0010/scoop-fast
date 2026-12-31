@@ -12,6 +12,7 @@ const shims = @import("shims.zig");
 const shortcuts = @import("shortcuts.zig");
 const env_ops = @import("env_ops.zig");
 const persist = @import("persist.zig");
+const psmodules = @import("psmodules.zig");
 const fsops = @import("fsops.zig");
 const console = @import("console.zig");
 const win32 = @import("win32.zig");
@@ -371,18 +372,22 @@ pub fn saveInstallFiles(
     defer info.deinit();
     try info.writer.writeAll("{\r\n");
     var first = true;
+    const json_writer = @import("out/json.zig");
     if (arch.len > 0) {
-        try info.writer.print("    \"architecture\": \"{s}\"", .{arch});
+        try info.writer.writeAll("    \"architecture\": ");
+        try json_writer.writeJsonString(&info.writer, arch);
         first = false;
     }
     if (url) |u| {
         if (!first) try info.writer.writeAll(",\r\n");
-        try info.writer.print("    \"url\": \"{s}\"", .{u});
+        try info.writer.writeAll("    \"url\": ");
+        try json_writer.writeJsonString(&info.writer, u);
         first = false;
     }
     if (bucket) |b| {
         if (!first) try info.writer.writeAll(",\r\n");
-        try info.writer.print("    \"bucket\": \"{s}\"", .{b});
+        try info.writer.writeAll("    \"bucket\": ");
+        try json_writer.writeJsonString(&info.writer, b);
         first = false;
     }
     try info.writer.writeAll("\r\n}\r\n");
@@ -467,6 +472,42 @@ fn showNotes(
 }
 
 /// 安装单个 app，对齐 install_app。成功返回 true。
+/// test_running_process：检查 app 目录下是否还有进程在运行，对齐 lib/install.ps1。
+pub fn testRunningProcess(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: env.Root,
+    app_dir: []const u8,
+    app: []const u8,
+    out: *std.Io.Writer,
+) !bool {
+    const script =
+        "$ErrorActionPreference='SilentlyContinue';" ++
+        "$dir=$args[0];" ++
+        "$rp=Get-Process | Where-Object { $_.Path -like ($dir + '\\*') } | Out-String;" ++
+        "if($rp){ [Console]::Out.Write($rp); exit 3 } else { exit 0 }";
+    const res = std.process.run(allocator, io, .{
+        .argv = &[_][]const u8{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script, app_dir },
+        .cwd = .{ .path = "." },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 16),
+        .create_no_window = true,
+    }) catch return false;
+    defer {
+        allocator.free(res.stdout);
+        allocator.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 3) return false;
+    if (env.configGetBool(allocator, root, "ignore_running_processes")) {
+        try console.warn(out, "The following instances of \"{s}\" are still running. Scoop is configured to ignore this condition.", .{app});
+        try out.writeAll(res.stdout);
+        return false;
+    }
+    try console.err(out, "The following instances of \"{s}\" are still running. Close them and try again.", .{app});
+    try out.writeAll(res.stdout);
+    return true;
+}
+
 pub fn installApp(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -593,9 +634,11 @@ pub fn installApp(
 
     try createShims(allocator, io, root, p, m, currentdir, global, arch, original_dir, persist_dir, out);
     try shortcuts.createStartMenuShortcuts(allocator, io, m, currentdir, global, arch, original_dir, persist_dir, out);
+    try psmodules.installPsmodule(allocator, io, environ, root, m, currentdir, global, out);
     try env_ops.envAddPath(allocator, io, environ, root, m, currentdir, global, arch, out);
     try env_ops.envSet(allocator, environ, m, global, arch, out);
     try persist.persistData(allocator, io, m, original_dir, persist_dir, out);
+    persist.persistPermission(allocator, io, root, m, global);
 
     runHookScript(allocator, io, m, "post_install", arch, currentdir, original_dir, persist_dir, app, global, out) catch |err| {
         if (err == error.HookFailed) return false;

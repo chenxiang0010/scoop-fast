@@ -9,6 +9,8 @@ const buckets = @import("../../buckets.zig");
 const scan = @import("../../scan.zig");
 const Manifest = @import("../../manifest.zig").Manifest;
 const helpers = @import("helpers.zig");
+const manifest_lookup = @import("../../manifest_lookup.zig");
+const manifest_mod = @import("../../manifest.zig");
 
 /// 递归求解上下文。
 pub const Resolver = struct {
@@ -24,6 +26,8 @@ pub const Resolver = struct {
     /// 本 resolver 分配的所有字符串，统一释放
     owned: std.array_list.Managed([]u8),
     debug: utils.DebugLogger,
+    /// 多 bucket 命中警告收集（可选）
+    warnings: ?*std.array_list.Managed([]u8) = null,
     /// 已安装应用索引，惰性构建：只有未指定 bucket 时才需要
     index: ?scan.Index = null,
 
@@ -60,10 +64,14 @@ pub const Resolver = struct {
 
     /// 递归解析依赖。返回 false 表示中断（找不到 manifest 或循环）。
     pub fn resolve(self: *Resolver, app_name: []const u8) !bool {
-        const parsed = buckets.parseApp(app_name);
-        const name = parsed.app;
+        // URL 和本地 manifest 路径不按 bucket/app 语法拆分
+        const is_url = manifest_lookup.isUrlOrUnc(app_name);
+        const is_local = !is_url and (utils.pathExists(self.io, app_name) or std.ascii.endsWithIgnoreCase(app_name, ".json"));
+        const parsed = if (is_url or is_local) buckets.parseApp("") else buckets.parseApp(app_name);
+        const name = if (is_url or is_local) app_name else parsed.app;
+        const explicit_bucket: ?[]const u8 = if (is_url or is_local) null else parsed.bucket;
 
-        var found = try self.findManifest(name, parsed.bucket);
+        var found = try self.findManifest(name, explicit_bucket);
         defer if (found.manifest) |*m| m.deinit();
 
         try self.unresolved.append(try self.own(try self.allocator.dupe(u8, app_name)));
@@ -130,6 +138,24 @@ pub const Resolver = struct {
     /// 按 Get-Manifest 的优先级找 manifest。
     fn findManifest(self: *Resolver, name: []const u8, explicit_bucket: ?[]const u8) !Found {
         var found = Found{};
+        // URL 或本地 Json 路径：直接读取 manifest
+        if (manifest_lookup.isUrlOrUnc(name)) {
+            var warnings = std.array_list.Managed([]u8).init(self.allocator);
+            defer {
+                for (warnings.items) |w| self.allocator.free(w);
+                warnings.deinit();
+            }
+            found.manifest = try manifest_lookup.urlManifest(self.allocator, self.io, name, &warnings);
+            if (found.manifest != null) found.url = try self.own(try self.allocator.dupe(u8, name));
+            return found;
+        }
+        if (std.ascii.endsWithIgnoreCase(name, ".json") or utils.pathExists(self.io, name)) {
+            if (utils.pathExists(self.io, name)) {
+                found.manifest = manifest_mod.loadFromFile(self.allocator, self.io, name) catch null;
+                if (found.manifest != null) found.url = try self.own(try self.allocator.dupe(u8, name));
+                return found;
+            }
+        }
 
         // 命令行显式给了 bucket：只用它
         if (explicit_bucket) |b| {
@@ -155,9 +181,16 @@ pub const Resolver = struct {
 
         // 未安装，或 install.json 记录的 bucket 已失效：退回全局搜索
         if (found.manifest == null) {
-            if (try buckets.findAppBucket(self.allocator, self.io, self.p, name)) |hit| {
+            var local_warnings = std.array_list.Managed([]u8).init(self.allocator);
+            defer local_warnings.deinit();
+            if (try manifest_lookup.findAppBucketAll(self.allocator, self.io, self.p, name, &local_warnings)) |hit| {
                 found.manifest = hit.manifest;
                 found.bucket = try self.own(hit.bucket);
+            }
+            if (self.warnings) |target| {
+                for (local_warnings.items) |w| try target.append(w);
+            } else {
+                for (local_warnings.items) |w| self.allocator.free(w);
             }
         }
         return found;

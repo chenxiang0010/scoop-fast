@@ -50,7 +50,7 @@ pub fn appnameFromUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
 }
 
 /// 读远程或 UNC 的 manifest，对齐 url_manifest。
-fn urlManifest(allocator: std.mem.Allocator, io: std.Io, url: []const u8, warnings: *std.array_list.Managed([]u8)) !?Manifest {
+pub fn urlManifest(allocator: std.mem.Allocator, io: std.Io, url: []const u8, warnings: *std.array_list.Managed([]u8)) !?Manifest {
     var body: ?[]u8 = null;
     if (std.mem.startsWith(u8, url, "\\\\")) {
         if (utils.readFileOwned(allocator, io, url, 8 << 20)) |t| {
@@ -103,10 +103,10 @@ fn isInstalled(allocator: std.mem.Allocator, io: std.Io, p: paths_mod.Paths, app
 }
 
 /// 在本地 bucket 里找到的 manifest 与 bucket 名。
-const FoundManifest = struct { manifest: Manifest, bucket: []u8 };
+pub const FoundManifest = struct { manifest: Manifest, bucket: []u8 };
 
 /// 在本地 bucket 里找 manifest，并记录多 bucket 命中的警告。
-fn findAppBucketAll(
+pub fn findAppBucketAll(
     allocator: std.mem.Allocator,
     io: std.Io,
     p: paths_mod.Paths,

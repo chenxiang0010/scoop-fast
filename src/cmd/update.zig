@@ -11,6 +11,7 @@ const engine = @import("../install_engine.zig");
 const shortcuts = @import("../shortcuts.zig");
 const env_ops = @import("../env_ops.zig");
 const persist = @import("../persist.zig");
+const psmodules = @import("../psmodules.zig");
 const fsops = @import("../fsops.zig");
 const install_info = @import("../install_info.zig");
 const console = @import("../console.zig");
@@ -18,6 +19,7 @@ const getopt = @import("../getopt.zig");
 const buckets = @import("../buckets.zig");
 const arch_mod = @import("../arch.zig");
 const win32 = @import("../win32.zig");
+const version_mod = @import("../version.zig");
 const install_cmd = @import("install.zig");
 
 /// 列出已安装 app 名。
@@ -84,6 +86,19 @@ fn downloadAndCheckCache(
     return true;
 }
 
+/// 计算用户 manifest（@version 安装生成）的路径。
+fn userManifestPath(allocator: std.mem.Allocator, p: paths_mod.Paths, app: []const u8) ![]u8 {
+    const fname = try std.fmt.allocPrint(allocator, "{s}.json", .{app});
+    defer allocator.free(fname);
+    return std.fs.path.join(allocator, &[_][]const u8{ p.root.home, "workspace", fname });
+}
+
+/// 今天的 yyyymmdd 字符串，供版本比较处理 nightly。
+fn todayString(allocator: std.mem.Allocator) ![]u8 {
+    const d = win32.localDate();
+    return std.fmt.allocPrint(allocator, "{d:0>4}{d:0>2}{d:0>2}", .{ d.y, d.m, d.d });
+}
+
 /// 更新单个 app。
 fn updateApp(
     allocator: std.mem.Allocator,
@@ -97,6 +112,7 @@ fn updateApp(
     quiet: bool,
     use_cache: bool,
     check_hash: bool,
+    independent: bool,
     out: *std.Io.Writer,
 ) !void {
     const old_opt = install_cmd.currentVersion(allocator, io, p, app, global);
@@ -113,15 +129,37 @@ fn updateApp(
     const arch = try allocator.dupe(u8, old_arch);
     defer allocator.free(arch);
 
-    // 解析新 manifest：优先 bucket，其次 url，否则按 app 查找
+    // -f 对 @version 用户 manifest 安装：重新按 bucket HEAD 解析
+    const userman = try userManifestPath(allocator, p, app);
+    defer allocator.free(userman);
+    const pin_broken = force and info.bucket == null and info.url != null and std.ascii.eqlIgnoreCase(info.url.?, userman);
+    var pin_bucket: ?[]u8 = null;
+    defer if (pin_bucket) |b| allocator.free(b);
+    if (pin_broken) {
+        if (try buckets.findAppBucket(allocator, io, p, app)) |hit| {
+            var h = hit;
+            defer h.manifest.deinit();
+            pin_bucket = h.bucket;
+        }
+    }
+
+    // 解析新 manifest：pin_broken 时优先新查到的 bucket，否则优先 bucket，其次 url，默认 main
     var spec_buf = std.Io.Writer.Allocating.init(allocator);
     defer spec_buf.deinit();
-    if (info.bucket) |b| {
+    if (pin_broken) {
+        if (pin_bucket) |b| {
+            try spec_buf.writer.print("{s}/{s}", .{ b, app });
+        } else if (info.url) |u| {
+            try spec_buf.writer.writeAll(u);
+        } else {
+            try spec_buf.writer.writeAll(app);
+        }
+    } else if (info.bucket) |b| {
         try spec_buf.writer.print("{s}/{s}", .{ b, app });
     } else if (info.url) |u| {
         try spec_buf.writer.writeAll(u);
     } else {
-        try spec_buf.writer.writeAll(app);
+        try spec_buf.writer.print("main/{s}", .{app});
     }
     var res = try manifest_lookup.resolve(allocator, io, environ, p, spec_buf.written());
     defer res.deinit();
@@ -147,6 +185,14 @@ fn updateApp(
         return;
     }
     try out.print("Updating '{s}' ({s} -> {s})\r\n", .{ app, old_version, version });
+    {
+        const app_dir = try p.appDir(allocator, app, global);
+        defer allocator.free(app_dir);
+        if (try engine.testRunningProcess(allocator, io, root, app_dir, app, out)) {
+            try out.writeAll("Running process detected, skip updating.\r\n");
+            return;
+        }
+    }
     try out.writeAll("Downloading new version\r\n");
     var check_hash_eff = check_hash;
     if (std.mem.eql(u8, m.str("version") orelse "", "nightly")) check_hash_eff = false;
@@ -165,6 +211,7 @@ fn updateApp(
     const refdir = try fsops.unlinkCurrent(allocator, io, environ, root, old_dir, out);
     defer allocator.free(refdir);
     if (old_manifest_opt) |m_old| {
+        try psmodules.uninstallPsmodule(allocator, io, environ, root, m_old, global, out);
         try env_ops.envRmPath(allocator, io, environ, root, m_old, refdir, global, arch, out);
         try env_ops.envRm(allocator, io, m_old, global, arch, out);
     }
@@ -187,8 +234,57 @@ fn updateApp(
     if (old_manifest_opt) |m_old| {
         engine.runHookScript(allocator, io, m_old, "post_uninstall", arch, old_dir, old_dir, persist_dir, app, global, out) catch {};
     }
-    const install_spec = spec_buf.written();
-    _ = try engine.installApp(allocator, io, environ, root, p, install_spec, arch, global, use_cache, false, out);
+    // 计算最终安装 spec：native 优先 bucket，存在 url 时（非 pin_broken 或没找到 bucket）覆盖为 url
+    var final_buf = std.Io.Writer.Allocating.init(allocator);
+    defer final_buf.deinit();
+    const bucket_used: ?[]const u8 = if (pin_broken) pin_bucket else info.bucket;
+    if (bucket_used) |b| {
+        try final_buf.writer.print("{s}/{s}", .{ b, app });
+    }
+    if (info.url) |u| {
+        if (!pin_broken or bucket_used == null) {
+            final_buf.deinit();
+            final_buf = std.Io.Writer.Allocating.init(allocator);
+            try final_buf.writer.writeAll(u);
+        }
+    }
+    if (final_buf.written().len == 0) try final_buf.writer.writeAll(app);
+    const install_spec = final_buf.written();
+    if (independent) {
+        _ = try engine.installApp(allocator, io, environ, root, p, install_spec, arch, global, use_cache, false, out);
+    } else {
+        // 更新时顺带补装缺失依赖（对齐 Get-Dependency 结果排除自身）
+        const resolver_mod = @import("depends/resolver.zig");
+        var dep_warnings = std.array_list.Managed([]u8).init(allocator);
+        defer {
+            for (dep_warnings.items) |w| allocator.free(w);
+            dep_warnings.deinit();
+        }
+        var resolver = resolver_mod.Resolver{
+            .allocator = allocator,
+            .io = io,
+            .p = p,
+            .arch = arch,
+            .root = root,
+            .resolved = std.array_list.Managed([]const u8).init(allocator),
+            .unresolved = std.array_list.Managed([]const u8).init(allocator),
+            .owned = std.array_list.Managed([]u8).init(allocator),
+            .debug = utils.DebugLogger.init(io, false),
+            .warnings = &dep_warnings,
+        };
+        defer resolver.deinit();
+        if (resolver.resolve(install_spec) catch false) {
+            for (dep_warnings.items) |w| try console.warn(out, "{s}", .{w});
+            for (resolver.resolved.items) |r| {
+                const parsed_r = buckets.parseApp(r);
+                if (std.mem.eql(u8, parsed_r.app, app)) continue;
+                const already = install_cmd.isInstalled(allocator, io, p, parsed_r.app, false) or install_cmd.isInstalled(allocator, io, p, parsed_r.app, true);
+                if (already) continue;
+                _ = engine.installApp(allocator, io, environ, root, p, r, arch, global, false, false, out) catch {};
+            }
+        }
+        _ = try engine.installApp(allocator, io, environ, root, p, install_spec, arch, global, use_cache, false, out);
+    }
 }
 
 /// 主入口。
@@ -210,6 +306,7 @@ pub fn run(
     const check_hash = !(g.has("s") or g.has("skip-hash-check"));
     const use_cache = !(g.has("k") or g.has("no-cache"));
     const quiet = g.has("q") or g.has("quiet");
+    const independent = g.has("i") or g.has("independent");
     const all = g.has("a") or g.has("all");
     const debug = utils.DebugLogger.init(io, false);
     var root = try env.resolveRoot(allocator, io, environ, debug);
@@ -308,6 +405,8 @@ pub fn run(
         for (outdated.items) |t| allocator.free(t.app);
         outdated.deinit();
     }
+    const update_nightly = env.configGetBool(allocator, root, "update_nightly");
+    const force_update = env.configGetBool(allocator, root, "force_update");
     for (targets.items) |t| {
         const old_opt = install_cmd.currentVersion(allocator, io, p, t.app, t.global);
         const old_ver = old_opt orelse {
@@ -320,30 +419,54 @@ pub fn run(
         var info = try install_info.load(allocator, io, old_dir);
         defer info.deinit(allocator);
         const held = info.hold;
-        var res = try manifest_lookup.resolve(allocator, io, environ, p, t.app);
-        defer res.deinit();
-        const latest = if (res.manifest) |mm| (mm.str("version") orelse "") else "";
-        const is_outdated = latest.len > 0 and !std.mem.eql(u8, latest, old_ver);
+        const userman = try userManifestPath(allocator, p, t.app);
+        defer allocator.free(userman);
+        const is_pin = force and info.bucket == null and info.url != null and std.ascii.eqlIgnoreCase(info.url.?, userman);
+        // 对齐 app_status：按安装时记录的 bucket/url 取 manifest
+        var latest_owned: ?[]u8 = null;
+        defer if (latest_owned) |x| allocator.free(x);
+        var latest: []const u8 = old_ver;
+        if (info.bucket != null or info.url != null) {
+            var spec_buf = std.Io.Writer.Allocating.init(allocator);
+            defer spec_buf.deinit();
+            if (info.bucket) |bb| {
+                try spec_buf.writer.print("{s}/{s}", .{ bb, t.app });
+            } else if (info.url) |u| {
+                try spec_buf.writer.writeAll(u);
+            }
+            var res = try manifest_lookup.resolve(allocator, io, environ, p, spec_buf.written());
+            defer res.deinit();
+            if (res.manifest) |mm| {
+                if (mm.str("version")) |v| {
+                    if (v.len > 0) {
+                        latest_owned = try allocator.dupe(u8, v);
+                        latest = latest_owned.?;
+                    }
+                }
+            }
+        }
+        const today = try todayString(allocator);
+        defer allocator.free(today);
+        const ord = try version_mod.compare(allocator, old_ver, latest, update_nightly, today);
+        const is_outdated = if (force_update) (ord != .equal) else (ord == .greater);
         if ((force or is_outdated) and !held) {
             try outdated.append(.{ .app = try allocator.dupe(u8, t.app), .global = t.global });
+            const shown = if (is_pin) "HEAD (forced)" else latest;
             var line = std.Io.Writer.Allocating.init(allocator);
             defer line.deinit();
-            try line.writer.print("{s}: {s} -> {s}", .{ t.app, old_ver, latest });
+            try line.writer.print("{s}: {s} -> {s}", .{ t.app, old_ver, shown });
             if (t.global) try line.writer.writeAll(" (global)");
             try console.writeLine(out, .yellow, console.useColor(), line.written());
         } else if (held and (force or is_outdated)) {
             try console.warn(out, "'{s}' is held to version {s}", .{ t.app, old_ver });
         } else if (!is_all) {
-            if (latest.len == 0) {
-                try console.info(out, "Please reinstall it or fix the manifest.", .{});
-            } else {
-                var line = std.Io.Writer.Allocating.init(allocator);
-                defer line.deinit();
-                try line.writer.print("{s}: {s} (latest version)", .{ t.app, old_ver });
-                try console.writeLine(out, .green, console.useColor(), line.written());
-            }
+            var line = std.Io.Writer.Allocating.init(allocator);
+            defer line.deinit();
+            try line.writer.print("{s}: {s} (latest version)", .{ t.app, old_ver });
+            try console.writeLine(out, .green, console.useColor(), line.written());
         }
     }
+    if (outdated.items.len > 0) try download.aria2Warnings(allocator, io, root, p, out);
     if (outdated.items.len > 1) {
         const line = try std.fmt.allocPrint(allocator, "Updating {d} outdated apps:", .{outdated.items.len});
         defer allocator.free(line);
@@ -354,7 +477,7 @@ pub fn run(
         try console.writeLine(out, .cyan, console.useColor(), "Updating one outdated app:");
     }
     for (outdated.items) |t| {
-        try updateApp(allocator, io, environ, root, p, t.app, t.global, force, quiet, use_cache, check_hash, out);
+        try updateApp(allocator, io, environ, root, p, t.app, t.global, force, quiet, use_cache, check_hash, independent, out);
     }
     return 0;
 }

@@ -160,6 +160,28 @@ pub fn configGetString(allocator: std.mem.Allocator, root: Root, key: []const u8
     return configString(allocator, text, key);
 }
 
+/// 按 key 取配置布尔值，不存在时返回默认值。
+pub fn configGetBoolDefault(allocator: std.mem.Allocator, root: Root, key: []const u8, default_val: bool) bool {
+    const text = root.config_json orelse return default_val;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch return default_val;
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return default_val,
+    };
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        if (!std.ascii.eqlIgnoreCase(entry.key_ptr.*, key)) continue;
+        return switch (entry.value_ptr.*) {
+            .bool => |b| b,
+            .string => |s| utils.truthy(s),
+            .integer => |i| i != 0,
+            else => false,
+        };
+    }
+    return default_val;
+}
+
 /// 按 key 取配置布尔值。
 pub fn configGetBool(allocator: std.mem.Allocator, root: Root, key: []const u8) bool {
     const text = root.config_json orelse return false;
