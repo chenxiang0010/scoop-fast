@@ -241,12 +241,14 @@ pub fn resolve(
             const parsed = buckets.parseApp(app_name);
             if (parsed.bucket) |b| {
                 // app_name 可能带 @version，替换成 parse_app 的 app 部分
+                const bucket_copy = try allocator.dupe(u8, b);
                 if (parsed.app.ptr != app_name.ptr or parsed.app.len != app_name.len) {
+                    const app_copy = try allocator.dupe(u8, parsed.app);
                     allocator.free(app_name);
-                    app_name = try allocator.dupe(u8, parsed.app);
+                    app_name = app_copy;
                 }
-                bucket = try allocator.dupe(u8, b);
-                manifest = try buckets.loadManifest(allocator, io, p, app_name, b, null);
+                bucket = bucket_copy;
+                manifest = try buckets.loadManifest(allocator, io, p, app_name, bucket_copy, null);
             } else {
                 if (try findAppBucketAll(allocator, io, p, app_name, &warnings)) |found| {
                     manifest = found.manifest;

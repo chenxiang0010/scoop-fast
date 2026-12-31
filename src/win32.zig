@@ -313,3 +313,202 @@ pub fn getProcessEnv(allocator: std.mem.Allocator, name: []const u8) ?[]u8 {
     std.unicode.utf16LeToUtf8ArrayList(&out, buf[0..i]) catch return null;
     return out.toOwnedSlice() catch null;
 }
+
+extern "ntdll" fn RtlGetVersion(lpVersionInformation: *RTL_OSVERSIONINFOW) callconv(.winapi) i32;
+
+/// Windows OSVERSIONINFOW 结构。
+const RTL_OSVERSIONINFOW = extern struct {
+    dwOSVersionInfoSize: u32,
+    dwMajorVersion: u32,
+    dwMinorVersion: u32,
+    dwBuildNumber: u32,
+    dwPlatformId: u32,
+    szCSDVersion: [128]u16,
+};
+
+/// 取 Windows build 号（对齐 [Environment]::OSVersion.Version.Build），失败返回 0。
+pub fn osBuildNumber() u32 {
+    if (comptime !is_windows) return 0;
+    var info: RTL_OSVERSIONINFOW = std.mem.zeroes(RTL_OSVERSIONINFOW);
+    info.dwOSVersionInfoSize = @sizeOf(RTL_OSVERSIONINFOW);
+    _ = RtlGetVersion(&info);
+    return info.dwBuildNumber;
+}
+
+/// SYSTEMTIME 结构。
+pub const SystemTime = extern struct {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+};
+extern "kernel32" fn GetLocalTime(lpSystemTime: *SystemTime) callconv(.winapi) void;
+
+/// 取当前本地日期（年/月/日）。
+pub fn localDate() struct { y: u16, m: u16, d: u16 } {
+    var st: SystemTime = std.mem.zeroes(SystemTime);
+    if (comptime is_windows) GetLocalTime(&st);
+    return .{ .y = st.wYear, .m = st.wMonth, .d = st.wDay };
+}
+
+extern "kernel32" fn SetFileAttributesW(lpFileName: [*:0]const u16, dwFileAttributes: u32) callconv(.winapi) i32;
+extern "kernel32" fn CreateHardLinkW(lpFileName: [*:0]const u16, lpExistingFileName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) i32;
+extern "kernel32" fn RemoveDirectoryW(lpPathName: [*:0]const u16) callconv(.winapi) i32;
+extern "kernel32" fn CreateFileW(lpFileName: [*:0]const u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ?*anyopaque, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetFileInformationByHandle(hFile: ?*anyopaque, lpFileInformation: *BY_HANDLE_FILE_INFORMATION) callconv(.winapi) i32;
+extern "kernel32" fn CloseHandle(hObject: ?*anyopaque) callconv(.winapi) i32;
+
+/// BY_HANDLE_FILE_INFORMATION 结构。
+const BY_HANDLE_FILE_INFORMATION = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: [8]u8,
+    ftLastAccessTime: [8]u8,
+    ftLastWriteTime: [8]u8,
+    dwVolumeSerialNumber: u32,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    nNumberOfLinks: u32,
+    nFileIndexHigh: u32,
+    nFileIndexLow: u32,
+};
+
+/// 是否是重解析点（junction / 符号链接）。
+pub fn isReparsePoint(path: []const u8) bool {
+    const a = fileAttributes(path) orelse return false;
+    return (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+/// 设置或清除只读属性（不清其他属性）。
+pub fn setReadonly(path: []const u8, ro: bool) void {
+    if (comptime !is_windows) return;
+    const attrs = fileAttributes(path) orelse return;
+    const ro_bit: u32 = 0x1;
+    const new_attrs = if (ro) (attrs | ro_bit) else (attrs & ~ro_bit);
+    var buf: [std.fs.max_path_bytes]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(&buf, path) catch return;
+    if (len >= buf.len) return;
+    buf[len] = 0;
+    _ = SetFileAttributesW(@ptrCast(&buf), new_attrs);
+}
+
+/// 创建硬链接（link 指向 existing）。成功返回 true。
+pub fn createHardLink(link: []const u8, existing: []const u8) bool {
+    if (comptime !is_windows) return false;
+    var buf1: [std.fs.max_path_bytes]u16 = undefined;
+    var buf2: [std.fs.max_path_bytes]u16 = undefined;
+    const l1 = std.unicode.utf8ToUtf16Le(&buf1, link) catch return false;
+    const l2 = std.unicode.utf8ToUtf16Le(&buf2, existing) catch return false;
+    if (l1 >= buf1.len or l2 >= buf2.len) return false;
+    buf1[l1] = 0;
+    buf2[l2] = 0;
+    return CreateHardLinkW(@ptrCast(&buf1), @ptrCast(&buf2), null) != 0;
+}
+
+/// 删除目录/链接本身（不递归）。对齐 Remove-Item 对 junction 的删除。
+pub fn removeDirOnly(path: []const u8) bool {
+    if (comptime !is_windows) return false;
+    var buf: [std.fs.max_path_bytes]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(&buf, path) catch return false;
+    if (len >= buf.len) return false;
+    buf[len] = 0;
+    return RemoveDirectoryW(@ptrCast(&buf)) != 0;
+}
+
+/// 文件是否有多个硬链接（判断是否是硬链接）。
+pub fn isHardLink(path: []const u8) bool {
+    if (comptime !is_windows) return false;
+    var buf: [std.fs.max_path_bytes]u16 = undefined;
+    const len = std.unicode.utf8ToUtf16Le(&buf, path) catch return false;
+    if (len >= buf.len) return false;
+    buf[len] = 0;
+    const h = CreateFileW(@ptrCast(&buf), 0x80, 7, null, 3, 0x02000000, null) orelse return false;
+    defer _ = CloseHandle(h);
+    var info: BY_HANDLE_FILE_INFORMATION = undefined;
+    if (GetFileInformationByHandle(h, &info) == 0) return false;
+    return info.nNumberOfLinks > 1;
+}
+
+extern "shell32" fn SHGetFolderPathW(hwnd: ?*anyopaque, csidl: i32, hToken: ?*anyopaque, dwFlags: u32, pszPath: [*]u16) callconv(.winapi) i32;
+
+/// 取已知文件夹路径（CSIDL）。失败返回 null。
+pub fn getFolderPath(allocator: std.mem.Allocator, csidl: i32) ?[]u8 {
+    if (comptime !is_windows) return null;
+    var buf: [260]u16 = undefined;
+    const hr = SHGetFolderPathW(null, csidl | 0x8000, null, 0, &buf);
+    if (hr < 0) return null;
+    var len: usize = 0;
+    while (len < buf.len and buf[len] != 0) : (len += 1) {}
+    var out = std.array_list.Managed(u8).init(allocator);
+    std.unicode.utf16LeToUtf8ArrayList(&out, buf[0..len]) catch return null;
+    return out.toOwnedSlice() catch null;
+}
+
+extern "shell32" fn IsUserAnAdmin() callconv(.winapi) i32;
+
+/// 当前进程是否管理员权限。
+pub fn isAdmin() bool {
+    if (comptime !is_windows) return false;
+    return IsUserAnAdmin() != 0;
+}
+
+extern "kernel32" fn GetVolumePathNameW(lpszFileName: [*:0]const u16, lpszVolumePathName: [*]u16, cchBufferLength: u32) callconv(.winapi) i32;
+extern "kernel32" fn GetVolumeInformationW(lpRootPathName: [*:0]const u16, lpVolumeNameBuffer: ?[*]u16, nVolumeNameSize: u32, lpVolumeSerialNumber: ?*u32, lpMaximumComponentLength: ?*u32, lpFileSystemFlags: ?*u32, lpFileSystemNameBuffer: ?[*]u16, nFileSystemNameSize: u32) callconv(.winapi) i32;
+
+/// 读 HKLM 下 DWORD 值。失败返回 null。
+pub fn regGetDwordHklm(subkey: []const u8, name: []const u8) ?u32 {
+    if (comptime !is_windows) return null;
+    var sub_w: [512]u16 = undefined;
+    const sub_len = std.unicode.utf8ToUtf16Le(&sub_w, subkey) catch return null;
+    if (sub_len + 1 >= sub_w.len) return null;
+    sub_w[sub_len] = 0;
+    var key: usize = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, @ptrCast(&sub_w), 0, 0x20019, &key) != 0) return null;
+    defer _ = RegCloseKey(key);
+    var name_w: [256]u16 = undefined;
+    const name_len = std.unicode.utf8ToUtf16Le(&name_w, name) catch return null;
+    if (name_len + 1 >= name_w.len) return null;
+    name_w[name_len] = 0;
+    var data: u32 = 0;
+    var size: u32 = 4;
+    var vtype: u32 = 0;
+    if (RegQueryValueExW(key, @ptrCast(&name_w), null, &vtype, @ptrCast(&data), &size) != 0) return null;
+    return data;
+}
+
+/// 取路径所在卷的文件系统名（如 NTFS）。
+pub fn volumeFormat(allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    if (comptime !is_windows) return null;
+    var path_w: [std.fs.max_path_bytes]u16 = undefined;
+    const plen = std.unicode.utf8ToUtf16Le(&path_w, path) catch return null;
+    if (plen >= path_w.len) return null;
+    path_w[plen] = 0;
+    var root: [260]u16 = undefined;
+    if (GetVolumePathNameW(@ptrCast(&path_w), &root, root.len) == 0) return null;
+    var fsname: [64]u16 = undefined;
+    if (GetVolumeInformationW(@ptrCast(&root), null, 0, null, null, null, &fsname, fsname.len) == 0) return null;
+    var n: usize = 0;
+    while (n < fsname.len and fsname[n] != 0) : (n += 1) {}
+    var list = std.array_list.Managed(u8).init(allocator);
+    std.unicode.utf16LeToUtf8ArrayList(&list, fsname[0..n]) catch return null;
+    return list.toOwnedSlice() catch null;
+}
+
+extern "kernel32" fn ReadFile(hFile: ?*anyopaque, lpBuffer: [*]u8, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *u32, lpOverlapped: ?*anyopaque) callconv(.winapi) i32;
+
+/// 读取标准输入全部内容。
+pub fn readStdinAll(allocator: std.mem.Allocator) ![]u8 {
+    var list = std.array_list.Managed(u8).init(allocator);
+    const h = GetStdHandle(0xFFFFFFF6);
+    if (h == null) return list.toOwnedSlice();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        var n: u32 = 0;
+        if (ReadFile(h, &buf, buf.len, &n, null) == 0 or n == 0) break;
+        try list.appendSlice(buf[0..n]);
+    }
+    return list.toOwnedSlice();
+}

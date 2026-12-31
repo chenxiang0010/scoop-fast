@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (opt.version) {
-        try out.writeAll("scoop-fast 0.1.4\n");
+        try out.writeAll("scoop-fast 0.2.0\n");
         return;
     }
     if (opt.help or opt.command == null) {
@@ -109,6 +109,36 @@ fn dispatch(
     }
     if (std.mem.eql(u8, cmd, "help")) {
         return @import("cmd/help.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "virustotal")) {
+        return @import("cmd/virustotal.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "import")) {
+        return @import("cmd/import.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "update")) {
+        return @import("cmd/update.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "create")) {
+        return @import("cmd/create.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "checkup")) {
+        return @import("cmd/checkup.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "reset")) {
+        return @import("cmd/reset.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "cleanup")) {
+        return @import("cmd/cleanup.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "uninstall")) {
+        return @import("cmd/uninstall.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "install")) {
+        return @import("cmd/install.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "download")) {
+        return @import("cmd/download.zig").run(allocator, io, environ, opt.rest, out);
     }
     if (std.mem.eql(u8, cmd, "cat")) {
         return @import("cmd/cat.zig").run(allocator, io, environ, opt.rest, out);

@@ -164,7 +164,7 @@ pub fn removePath(
     defer allocator.free(sp.rest);
     if (sp.in.len > 0) {
         if (!quiet) {
-            const home = std.process.getEnvVarOwned(allocator, "USERPROFILE") catch allocator.dupe(u8, "") catch return;
+            const home = win32.getProcessEnv(allocator, "USERPROFILE") orelse (try allocator.dupe(u8, ""));
             defer allocator.free(home);
             for (paths) |p| {
                 const fp = try friendlyPath(allocator, home, p);
