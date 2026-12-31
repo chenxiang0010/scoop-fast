@@ -104,6 +104,15 @@ fn dispatch(
     if (std.mem.eql(u8, cmd, "unhold")) {
         return @import("cmd/hold.zig").runHold(allocator, io, environ, opt.rest, out, false);
     }
+    if (std.mem.eql(u8, cmd, "home")) {
+        return @import("cmd/home.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "help")) {
+        return @import("cmd/help.zig").run(allocator, io, environ, opt.rest, out);
+    }
+    if (std.mem.eql(u8, cmd, "cat")) {
+        return @import("cmd/cat.zig").run(allocator, io, environ, opt.rest, out);
+    }
     try json.writeFailure(out, "not implemented");
     return 0;
 }
@@ -131,6 +140,9 @@ fn printUsage(out: *std.Io.Writer) !void {
         \\  alias list|add|rm   Manage scoop aliases
         \\  shim list|info      Inspect Scoop shims
         \\  hold / unhold       Hold or unhold installed apps
+        \\  home <app>          Open the app homepage
+        \\  help [command]      Show help for a command
+        \\  cat <app>           Show the manifest JSON of an app
         \\
         \\Options:
         \\  --json              Always print JSON envelope

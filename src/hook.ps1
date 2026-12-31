@@ -70,7 +70,7 @@ function scoop {
 
     # export 不在此列：它的输出是纯 JSON 文本（scoopfile），
     # 交给 hook 的 PSObject 还原逻辑会被当成对象数组，破坏 JSON 结构。
-    $hooked = @('list', 'status', 'which', 'info', 'depends', 'search', 'prefix', 'cache', 'config', 'bucket', 'alias', 'shim', 'hold', 'unhold')
+    $hooked = @('list', 'status', 'which', 'info', 'depends', 'search', 'prefix', 'cache', 'config', 'bucket', 'alias', 'shim', 'hold', 'unhold', 'home', 'help', 'cat')
     if ($hooked -notcontains $cmd) {
         return Invoke-ScoopFastOrig $args
     }

@@ -31,6 +31,7 @@ pub const Color = enum {
 pub const PreambleLine = struct {
     text: []const u8,
     color: Color = .none,
+    no_newline: bool = false,
 };
 
 /// 写一个成功信封。items_json 已是序列化好的 JSON 数组文本。
@@ -40,11 +41,23 @@ pub fn writeSuccess(
     preamble: []const PreambleLine,
     items_json: []const u8,
 ) !void {
+    return writeSuccessExit(writer, typename, preamble, items_json, 0);
+}
+
+/// 带退出码的成功信封（hook 会把退出码同步到 $LASTEXITCODE）。
+pub fn writeSuccessExit(
+    writer: *std.Io.Writer,
+    typename: ?[]const u8,
+    preamble: []const PreambleLine,
+    items_json: []const u8,
+    exit_code: u8,
+) !void {
     try writer.writeAll("{\"ok\":true");
     if (typename) |t| {
         try writer.writeAll(",\"typename\":");
         try writeJsonString(writer, t);
     }
+    if (exit_code != 0) try writer.print(",\"exitCode\":{d}", .{exit_code});
     try writer.writeAll(",\"preamble\":[");
     for (preamble, 0..) |line, i| {
         if (i > 0) try writer.writeAll(",");
@@ -52,6 +65,7 @@ pub fn writeSuccess(
         try writeJsonString(writer, line.text);
         try writer.writeAll(",\"color\":");
         try writeJsonString(writer, line.color.name());
+        if (line.no_newline) try writer.writeAll(",\"noNewline\":true");
         try writer.writeAll("}");
     }
     try writer.writeAll("],\"items\":");

@@ -86,3 +86,69 @@ test "嵌套缩进" {
     try writeValue(&w, v, 0);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "       1,") != null);
 }
+
+/// 对齐 lib/json.ps1 的 normalize_values：对象递归；字符串按行拆分（多行转数组）；
+/// 单元素数组展开（元素本身是数组时保留）；数组里的对象不递归。
+pub fn normalize(allocator: std.mem.Allocator, value: std.json.Value) anyerror!std.json.Value {
+    return switch (value) {
+        .object => |obj| blk: {
+            var out: std.json.ObjectMap = .{};
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const v = try normalizeProperty(allocator, entry.value_ptr.*);
+                try out.put(allocator, entry.key_ptr.*, v);
+            }
+            break :blk .{ .object = out };
+        },
+        else => value,
+    };
+}
+
+/// 处理单个属性值：嵌套对象递归、字符串拆行、数组展平。
+fn normalizeProperty(allocator: std.mem.Allocator, value: std.json.Value) anyerror!std.json.Value {
+    if (value == .object) return try normalize(allocator, value);
+    if (value == .string) {
+        var parts = try splitLinesTrimmed(allocator, value.string);
+        if (parts.items.len > 1) return .{ .array = parts };
+        parts.deinit(); // 单行时释放临时数组，保留原字符串
+        return value;
+    }
+    if (value == .array) {
+        const items = value.array.items;
+        if (items.len == 1) {
+            if (items[0] == .array) return value;
+            return items[0];
+        }
+        if (items.len > 1) {
+            var arr = std.array_list.Managed(std.json.Value).init(allocator);
+            for (items) |el| {
+                if (el == .array and el.array.items.len == 1) {
+                    try arr.append(el.array.items[0]);
+                } else {
+                    try arr.append(el);
+                }
+            }
+            return .{ .array = arr };
+        }
+        return value;
+    }
+    return value;
+}
+
+/// 按 \r?\n 拆行并 trim 每行，返回 std.json.Value 数组的底层 array list。
+fn splitLinesTrimmed(allocator: std.mem.Allocator, s: []const u8) !std.json.Array {
+    var arr = std.array_list.Managed(std.json.Value).init(allocator);
+    var it = std.mem.splitScalar(u8, s, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        const trimmed = std.mem.trim(u8, line, " \t\r\n");
+        try arr.append(.{ .string = trimmed });
+    }
+    return arr;
+}
+
+/// 按 ConvertToPrettyJson 的流程输出：先 normalize，再按 4 空格格式写。
+pub fn writePretty(allocator: std.mem.Allocator, w: *std.Io.Writer, value: std.json.Value) !void {
+    const normalized = try normalize(allocator, value);
+    try writeValue(w, normalized, 0);
+}

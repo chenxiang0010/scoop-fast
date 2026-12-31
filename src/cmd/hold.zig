@@ -49,7 +49,8 @@ fn saveInstallInfo(allocator: std.mem.Allocator, io: std.Io, version_dir: []cons
     for (null_keys.items) |k| _ = obj.orderedRemove(k);
     var buf = std.Io.Writer.Allocating.init(allocator);
     defer buf.deinit();
-    try pretty.writeValue(&buf.writer, value.*, 0);
+    const normalized = try pretty.normalize(allocator, value.*);
+    try pretty.writeValue(&buf.writer, normalized, 0);
     try buf.writer.writeAll("\r\n");
     const out_path = try std.fs.path.join(allocator, &[_][]const u8{ version_dir, "scoop-install.json" });
     defer allocator.free(out_path);

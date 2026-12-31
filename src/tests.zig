@@ -37,4 +37,6 @@ comptime {
     _ = @import("cmd/status.zig");
     _ = @import("size.zig");
     _ = @import("out/pretty_json.zig");
+    _ = @import("envvars.zig");
+    _ = @import("shims.zig");
 }
